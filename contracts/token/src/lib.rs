@@ -150,10 +150,7 @@ impl LoyaltyToken {
         if amount < 0 {
             panic_with_error!(&env, TokenError::NegativeAmount);
         }
-        let allowance = Self::allowance(env.clone(), from.clone(), spender.clone());
-        if allowance < amount {
-            panic_with_error!(&env, TokenError::InsufficientAllowance);
-        }
+        Self::require_allowance(&env, from.clone(), spender.clone(), amount);
         Self::spend_allowance(&env, from.clone(), spender.clone(), amount);
         Self::do_transfer(&env, from.clone(), to, amount);
     }
@@ -188,10 +185,7 @@ impl LoyaltyToken {
         if amount < 0 {
             panic_with_error!(&env, TokenError::NegativeAmount);
         }
-        let allowance = Self::allowance(env.clone(), from.clone(), spender.clone());
-        if allowance < amount {
-            panic_with_error!(&env, TokenError::InsufficientAllowance);
-        }
+        Self::require_allowance(&env, from.clone(), spender.clone(), amount);
         Self::spend_allowance(&env, from.clone(), spender.clone(), amount);
         Self::subtract_balance(&env, from, amount);
     }
@@ -221,12 +215,31 @@ impl LoyaltyToken {
         env.events().publish(("transfer", from, to), (amount,));
     }
 
+    /// Assert `spender` holds a live allowance of at least `amount` from
+    /// `from`. Expiry is reported distinctly from insufficiency so callers (and
+    /// users) can tell a stale approval apart from an exhausted one.
+    pub(crate) fn require_allowance(env: &Env, from: Address, spender: Address, amount: i128) {
+        let data: Option<AllowanceData> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Allowance(from.clone(), spender.clone()));
+        match data {
+            Some(a)
+                if a.live_until_ledger != 0 && a.live_until_ledger < env.ledger().sequence() =>
+            {
+                panic_with_error!(env, TokenError::AllowanceExpired);
+            }
+            Some(a) if a.amount < amount => {
+                panic_with_error!(env, TokenError::InsufficientAllowance);
+            }
+            None => panic_with_error!(env, TokenError::InsufficientAllowance),
+            _ => {}
+        }
+    }
+
     pub(crate) fn spend_allowance(env: &Env, from: Address, spender: Address, amount: i128) {
         let key = DataKey::Allowance(from.clone(), spender.clone());
         let data: AllowanceData = env.storage().persistent().get(&key).unwrap();
-        if data.live_until_ledger != 0 && data.live_until_ledger < env.ledger().sequence() {
-            panic_with_error!(env, TokenError::AllowanceExpired);
-        }
         let remaining = data.amount - amount;
         env.storage().persistent().set(
             &key,

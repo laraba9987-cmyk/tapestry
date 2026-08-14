@@ -59,7 +59,14 @@ pub enum IssuanceError {
     InvalidWindow = 7,
     InvalidRate = 8,
     Overflow = 9,
+    TokenImmutable = 10,
 }
+
+/// Number of ledgers `MerchantConfig`/`Totals` are kept alive after their last
+/// write. Persistent entries are never deleted on expiry (restored at the
+/// protocol minimum TTL), so refreshing to a bounded lifetime keeps in-use keys
+/// alive while stopping abandoned keys from accruing rent at the maximum rate.
+const STORAGE_TTL: u32 = 1_000_000;
 
 // ---------------------------------------------------------------------------
 // Contract
@@ -90,6 +97,11 @@ impl PointsIssuance {
     /// `cap` is the maximum points a single customer may receive per rolling
     /// `cap_window_secs` window. `token` must be a SEP-41 token whose admin is
     /// this contract, so the coalition controls supply.
+    ///
+    /// Once a merchant has issuance activity (any mint/burn recorded), its
+    /// `token` is immutable: reassigning it would strand existing points and
+    /// break the settlement vault's token pinning. Cap/window may still be
+    /// updated.
     pub fn register_merchant(
         env: Env,
         merchant: Address,
@@ -107,14 +119,24 @@ impl PointsIssuance {
             panic_with_error!(&env, IssuanceError::InvalidWindow);
         }
 
+        let existing: Option<MerchantConfig> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MerchantConfig(merchant.clone()));
+        if let Some(prev) = &existing {
+            if prev.token != token && has_merchant_activity(&env, &merchant) {
+                panic_with_error!(&env, IssuanceError::TokenImmutable);
+            }
+        }
+
         let cfg = MerchantConfig {
             token,
             cap,
             cap_window_secs,
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::MerchantConfig(merchant.clone()), &cfg);
+        let key = DataKey::MerchantConfig(merchant.clone());
+        env.storage().persistent().set(&key, &cfg);
+        refresh_ttl(&env, &key);
 
         env.events()
             .publish((Symbol::new(&env, "MemberRegistered"), merchant), (&cfg,));
@@ -140,9 +162,9 @@ impl PointsIssuance {
 
         cfg.cap = cap;
         cfg.cap_window_secs = cap_window_secs;
-        env.storage()
-            .persistent()
-            .set(&DataKey::MerchantConfig(merchant.clone()), &cfg);
+        let key = DataKey::MerchantConfig(merchant.clone());
+        env.storage().persistent().set(&key, &cfg);
+        refresh_ttl(&env, &key);
         env.events()
             .publish((Symbol::new(&env, "CapUpdated"), merchant), (&cfg,));
     }
@@ -369,10 +391,26 @@ fn write_window_state(
 ) {
     let key = DataKey::WindowIssued(merchant.clone(), customer.clone(), window);
     env.storage().temporary().set(&key, &issued);
+    // Opportunistic cleanup on the hot path: drop the previous bucket for this
+    // pair, so a rolling window leaves at most the current bucket (any older
+    // stragglers are expired by their own TTL below).
+    sweep_previous_bucket(env, merchant, customer, window);
     // Bound the storage footprint: each (merchant, customer, bucket) key is a
     // temporary entry that expires a few window periods after its last write.
     let ttl = window_key_ttl(env, window_secs);
     env.storage().temporary().extend_ttl(&key, ttl, ttl);
+}
+
+/// Remove the `window - 1` bucket key for `(merchant, customer)` if present, so
+/// stale bucket keys stop counting toward the cap and stop accruing rent.
+fn sweep_previous_bucket(env: &Env, merchant: &Address, customer: &Address, window: u64) {
+    if window == 0 {
+        return;
+    }
+    let prev = DataKey::WindowIssued(merchant.clone(), customer.clone(), window - 1);
+    if env.storage().temporary().has(&prev) {
+        env.storage().temporary().remove(&prev);
+    }
 }
 
 /// Number of ledgers a `WindowIssued` bucket key is kept alive after its last
@@ -401,9 +439,31 @@ fn update_totals(env: &Env, merchant: &Address, f: impl FnOnce(&mut IssuanceTota
             granted_count: 0,
         });
     f(&mut t);
+    let key = DataKey::Totals(merchant.clone());
+    env.storage().persistent().set(&key, &t);
+    refresh_ttl(env, &key);
+}
+
+/// Whether a merchant has any recorded issuance activity (mint/burn history),
+/// which makes its token immutable.
+fn has_merchant_activity(env: &Env, merchant: &Address) -> bool {
     env.storage()
         .persistent()
-        .set(&DataKey::Totals(merchant.clone()), &t);
+        .get::<_, IssuanceTotals>(&DataKey::Totals(merchant.clone()))
+        .map(|t| {
+            t.total_issued != 0
+                || t.total_burned != 0
+                || t.purchase_count != 0
+                || t.granted_count != 0
+        })
+        .unwrap_or(false)
+}
+
+/// Refresh the TTL of a persistent key after a write (see `STORAGE_TTL`).
+fn refresh_ttl(env: &Env, key: &DataKey) {
+    env.storage()
+        .persistent()
+        .extend_ttl(key, STORAGE_TTL, STORAGE_TTL);
 }
 
 fn checked_add_i128(env: &Env, a: i128, b: i128) -> i128 {

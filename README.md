@@ -94,10 +94,12 @@ The dashboard needs the testnet signing keys in `dashboard/.env.local`
 
 ## Status / Roadmap
 
-- [x] Contracts + 40 unit tests (caps, rounding, over-cap, allowance,
-      multi-merchant isolation, rate directionality, oversettlement)
+- [x] Contracts + 49 unit tests (caps, rounding, over-cap, allowance &
+      allowance-expiry, multi-merchant isolation, rate directionality,
+      oversettlement, rate bound, TTL/storage budgeting)
 - [x] Deployed + seeded on testnet, verified live redemption flow
-- [x] Dashboard (Redeem / Issue / Admin tabs) wired to testnet
+- [x] Dashboard (Redeem / Issue / Admin tabs) wired to testnet; approve + redeem
+      submitted atomically in a single transaction
 - [x] CI (fmt, clippy, tests, wasm build, dashboard build)
 - [ ] gas-gated revocation of stale allowances
 - [ ] batch reconciliation triggers, cross-platform settlement (USDC)

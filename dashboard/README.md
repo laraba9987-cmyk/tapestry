@@ -32,8 +32,11 @@ npm run build    # type-check + production build → dist/
 ## What it does
 
 - **Redeem** tab: pick a source/target merchant pair, enter an amount, and the
-  customer flow runs approve → settlement.redeem against the deployed testnet
-  contracts. Shows live balances and the customer's redemption history.
+  customer flow runs `approve → settlement.redeem` **atomically in a single
+  transaction** against the deployed testnet contracts. If the redeem leg
+  reverts, the whole transaction reverts — no dangling allowance is left behind
+  (on success the allowance is consumed to 0 naturally). Shows live balances and
+  the customer's redemption history.
 - **Issue** tab: a merchant mints loyalty points to a customer (subject to the
   per-window issuance cap).
 - **Admin** tab: set the conversion rate between two merchants (only the

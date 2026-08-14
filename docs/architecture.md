@@ -53,7 +53,7 @@ merchant tokens (each `LoyaltyToken` is deployed with `admin = points-issuance`)
 | Method | Auth (required signer) | Effect |
 |---|---|---|
 | `initialize(admin)` | – | bootstrap; sets protocol admin |
-| `register_merchant(merchant, token, cap, cap_window_secs)` | protocol `admin` | registers/updates a coalition member + token + cap policy |
+| `register_merchant(merchant, token, cap, cap_window_secs)` | protocol `admin` | registers/updates a coalition member + token + cap policy; `token` is immutable once the merchant has issuance activity |
 | `set_cap(merchant, cap, cap_window_secs)` | protocol `admin` | adjusts anti-abuse policy |
 | `issue(merchant, customer, amount)` | `merchant` address *or* protocol `admin` | mint customer points subject to the window cap |
 | `credit(merchant, customer, amount)` | settlement contract address | used by settlement during cross-merchant redemption to mint the *receiving* merchant's points |
@@ -68,10 +68,10 @@ Owns conversion rules and the inter-merchant net-obligation ledger.
 | Method | Auth | Effect |
 |---|---|---|
 | `initialize(issuance_addr, admin)` | – | bootstrap |
-| `set_rate(from, to, num, den)` | `admin` | set/update the conversion rate (see conversion-rules.md) |
+| `set_rate(from, to, num, den)` | `admin` | set/update the conversion rate (see conversion-rules.md); `num <= den` enforced so credit can never inflate supply |
 | `disable_rate(from, to)` | `admin` | explicitly disable a conversion route; `rate` reports `Disabled` and `redeem` reverts with `NoRate` |
-| `redeem(customer, from, to, amount)` | `customer` | cross-merchant redemption (pull→convert→credit); both merchants must be registered |
-| `burn_vault(merchant, amount)` | `admin` | destroy locked vault points backing redemptions |
+| `redeem(customer, from, to, amount)` | `customer` | cross-merchant redemption (pull→convert→credit); both merchants must be registered; the from-merchant token is pinned on first redemption |
+| `burn_vault(merchant, amount)` | `admin` | destroy locked vault points backing redemptions against the merchant's pinned token |
 | `settle(from, to, paid_amount)` | `admin` | mark a pair's obligation partially/fully settled |
 | `rate(from, to)` | view | returns `RateView::{Unset, Disabled, Active(Rational)}` so callers can distinguish never-set from explicitly disabled |
 | `net_obligation(from, to)` | view | running inter-merchant debt |
@@ -106,6 +106,27 @@ Settlement               -> Address                      // trusted cross-caller
 > stop counting toward the cap and stop accruing rent. See
 > `expired_window_buckets_stop_counting`.
 
+## Storage budgeting & TTL
+
+Storage is bounded so abandoned keys stop accruing rent:
+
+- **`WindowIssued` buckets are temporary.** Each `(merchant, customer, window)`
+  bucket is written to temporary storage with a TTL of roughly three window
+  periods (`window_secs / 5 * 3` ledgers at the ~5s cadence, floored at the
+  temporary minimum and capped at the protocol maximum). A bucket therefore
+  survives its own window and then expires — expired temporary entries are
+  removed from the ledger, so stale buckets stop counting toward the cap and
+  stop accruing rent. Additionally, when a new bucket opens, the *previous*
+  bucket for the pair is swept opportunistically on the hot path, so a rolling
+  window leaves at most the current bucket.
+- **Persistent keys refresh their TTL on write.** `Totals`, `MerchantConfig`
+  (points-issuance) and `History`, `Obligation`, `VaultToken` (settlement) are
+  refreshed to a bounded 1M-ledger TTL after every write. Persistent entries are
+  never deleted (expired ones are restored at the protocol minimum TTL), so
+  without the refresh an in-use key would keep the default minimum forever and
+  accrue rent at the maximum rate; with it, a key that is written regularly
+  stays alive while an abandoned key stops accruing at that rate.
+
 ```text
 // settlement
 SettlementAdmin          -> Address
@@ -113,6 +134,8 @@ Issuance                 -> Address
 (Rate, from, to)         -> Rational { num: u32, den: u32 }
 (Ledger, from, to)       -> NetObligation { net_amount, settle_count }   // running tally
 EventIndex               -> u64                                    // monotonic id for history
+(History, customer)      -> Vec<SettlementEvent>                   // bounded ring buffer (25)
+(VaultToken, merchant)   -> Address    // token pinned at first redemption; burn_vault uses it
 ```
 
 ## Event schema
