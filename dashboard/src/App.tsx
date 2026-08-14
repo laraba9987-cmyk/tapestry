@@ -14,9 +14,21 @@ import {
   issuePoints,
   redeem,
   setRate,
+  type RateView,
 } from './lib/api';
 
 type Tab = 'redeem' | 'issue' | 'admin';
+
+function rateLabel(rate: RateView): string {
+  switch (rate.kind) {
+    case 'active':
+      return `${rate.num}:${rate.den}`;
+    case 'disabled':
+      return 'disabled';
+    case 'unset':
+      return '…';
+  }
+}
 
 interface Toast {
   kind: 'ok' | 'err';
@@ -146,7 +158,7 @@ function RedeemPanel({ busy, setBusy, setToast }: PanelProps) {
   const [fromM, setFromM] = useState(MERCHANTS[0].address);
   const [toM, setToM] = useState(MERCHANTS[1].address);
   const [amount, setAmount] = useState('100');
-  const [rate, setRateState] = useState<[number, number] | null>(null);
+  const [rate, setRateState] = useState<RateView>({ kind: 'unset' });
   const [refresh, setRefresh] = useState(0);
 
   useEffect(() => {
@@ -155,7 +167,8 @@ function RedeemPanel({ busy, setBusy, setToast }: PanelProps) {
       .catch((e) => setToast({ kind: 'err', msg: String(e) }));
   }, [fromM, toM]);
 
-  const estOut = rate && Number(amount) ? Math.floor((Number(amount) * rate[0]) / rate[1]) : 0;
+  const estOut =
+    rate.kind === 'active' && Number(amount) ? Math.floor((Number(amount) * rate.num) / rate.den) : 0;
 
   const doRedeem = async () => {
     setBusy(true);
@@ -221,12 +234,12 @@ function RedeemPanel({ busy, setBusy, setToast }: PanelProps) {
           />
         </label>
         <p className="mt-2 text-sm text-slate-400">
-          Rate {fromM === toM ? 'set' : `${rate ? rate[0] + ':' + rate[1] : '…'}`} → expected out:{' '}
+          Rate {fromM === toM ? 'set' : rateLabel(rate)} → expected out:{' '}
           <span className="text-emerald-300">{estOut}</span>
         </p>
         <button
           onClick={doRedeem}
-          disabled={busy || fromM === toM || !rate}
+          disabled={busy || fromM === toM || rate.kind !== 'active'}
           className="mt-3 w-full rounded bg-emerald-600 px-4 py-2 text-sm font-medium hover:bg-emerald-500 disabled:opacity-40"
         >
           {busy ? 'Submitting…' : 'Approve + Redeem'}
@@ -330,7 +343,7 @@ function AdminPanel({ busy, setBusy, setToast }: PanelProps) {
         getRate(fromM, toM),
         getNetObligation(fromM, toM),
       ]);
-      setCurrent(r[0] + ':' + r[1]);
+      setCurrent(rateLabel(r));
       setObl(o);
     } catch (e) {
       setToast({ kind: 'err', msg: String(e) });

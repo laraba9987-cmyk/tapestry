@@ -89,7 +89,12 @@ export async function setRate(from: string, to: string, num: number, den: number
   });
 }
 
-export async function getRate(from: string, to: string): Promise<[number, number]> {
+export type RateView =
+  | { kind: 'unset' }
+  | { kind: 'disabled' }
+  | { kind: 'active'; num: number; den: number };
+
+export async function getRate(from: string, to: string): Promise<RateView> {
   const rate = await readContract<any>(
     SETTLEMENT,
     'get_rate',
@@ -99,7 +104,17 @@ export async function getRate(from: string, to: string): Promise<[number, number
     ],
     SECRETS.customer
   );
-  return [Number(rate.num), Number(rate.den)];
+  if (!rate) return { kind: 'unset' };
+  if (typeof rate.num === 'number' && typeof rate.den === 'number') {
+    return { kind: 'active', num: Number(rate.num), den: Number(rate.den) };
+  }
+  // RateView union serialized by scValToNative as { Unset | Disabled | Active: {...} }.
+  const key = Object.keys(rate)[0];
+  if (key === 'Active') {
+    return { kind: 'active', num: Number(rate.Active.num), den: Number(rate.Active.den) };
+  }
+  if (key === 'Disabled') return { kind: 'disabled' };
+  return { kind: 'unset' };
 }
 
 export async function getHistory(customer: string): Promise<any[]> {

@@ -41,6 +41,17 @@ pub struct Rational {
     pub den: u32,
 }
 
+/// Result of a rate lookup. Distinguishes a route that was never configured
+/// (`Unset`) from one that was explicitly disabled (`Disabled`) so off-chain
+/// consumers can render each state precisely.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RateView {
+    Unset,
+    Disabled,
+    Active(Rational),
+}
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettlementEvent {
@@ -64,6 +75,7 @@ pub enum SettlementError {
     UnknownMerchant = 7,
     NotInitialized = 8,
     Oversettlement = 9,
+    Overflow = 10,
 }
 
 const HISTORY_LIMIT: usize = 25;
@@ -135,7 +147,14 @@ impl Settlement {
     /// locked points backing redemptions). The vault is the settlement
     /// contract's own balance, so it can burn them directly; the
     /// points-issuance contract records the accounting and emits `Burned`.
+    ///
+    /// Authorization: protocol admin only. Burning drains the liability
+    /// backing the net-obligation ledger, so it must never be reachable by an
+    /// arbitrary caller.
     pub fn burn_vault(env: Env, merchant: Address, amount: i128) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+
         let issuance: Address = env.storage().instance().get(&DataKey::Issuance).unwrap();
         if amount <= 0 {
             panic_with_error!(&env, SettlementError::ZeroAmount);
@@ -189,11 +208,15 @@ impl Settlement {
             panic_with_error!(&env, SettlementError::ZeroAmount);
         }
 
-        let rate: Rational = env
+        let rate: Rational = match env
             .storage()
             .persistent()
-            .get(&DataKey::Rate(from_merchant.clone(), to_merchant.clone()))
-            .unwrap_or_else(|| panic_with_error!(&env, SettlementError::NoRate));
+            .get::<_, Rational>(&DataKey::Rate(from_merchant.clone(), to_merchant.clone()))
+        {
+            Some(r) if r.num == 0 => panic_with_error!(&env, SettlementError::NoRate),
+            Some(r) => r,
+            None => panic_with_error!(&env, SettlementError::NoRate),
+        };
 
         let converted = convert(&env, amount, &rate);
         if converted == 0 {
@@ -202,9 +225,12 @@ impl Settlement {
 
         let issuance: Address = env.storage().instance().get(&DataKey::Issuance).unwrap();
 
-        // 1. Resolve the from-merchant token and lock the customer's points
-        //    into the vault (requires customer allowance + settlement spender).
+        // 1. Resolve BOTH merchant tokens up front. An unregistered merchant
+        //    (from or to) must fail consistently with `UnknownMerchant` before
+        //    any state is touched, so the error class is symmetric.
         let from_token: Address = token_for(&env, &issuance, &from_merchant);
+        let _to_token: Address = token_for(&env, &issuance, &to_merchant);
+
         let vault = env.current_contract_address();
         env.invoke_contract::<()>(
             &from_token,
@@ -235,7 +261,10 @@ impl Settlement {
         //    converted value.
         let obl_key = DataKey::Obligation(from_merchant.clone(), to_merchant.clone());
         let net: i128 = env.storage().persistent().get(&obl_key).unwrap_or(0);
-        env.storage().persistent().set(&obl_key, &(net + converted));
+        let updated = net
+            .checked_add(converted)
+            .unwrap_or_else(|| panic_with_error!(&env, SettlementError::Overflow));
+        env.storage().persistent().set(&obl_key, &updated);
 
         // 4. History + event.
         let seq = next_seq(&env);
@@ -267,8 +296,31 @@ impl Settlement {
     // Views
     // ------------------------------------------------------------------
 
-    pub fn rate(env: Env, from: Address, to: Address) -> Option<Rational> {
-        env.storage().persistent().get(&DataKey::Rate(from, to))
+    /// Look up the conversion rate for `from -> to`.
+    ///
+    /// Returns `RateView::Unset` when no rate was ever configured, `Disabled`
+    /// when the route was explicitly disabled via `disable_rate`, and
+    /// `Active(rate)` otherwise.
+    pub fn rate(env: Env, from: Address, to: Address) -> RateView {
+        match env.storage().persistent().get(&DataKey::Rate(from, to)) {
+            Some(Rational { num: 0, .. }) => RateView::Disabled,
+            Some(r) => RateView::Active(r),
+            None => RateView::Unset,
+        }
+    }
+
+    /// Disable the conversion route `from -> to`. After this, `rate` reports
+    /// `Disabled` and any redemption on the route reverts with `NoRate`.
+    pub fn disable_rate(env: Env, from: Address, to: Address) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+
+        env.storage().persistent().set(
+            &DataKey::Rate(from.clone(), to.clone()),
+            &Rational { num: 0, den: 1 },
+        );
+        env.events()
+            .publish((Symbol::new(&env, "RateDisabled"), from, to), ());
     }
 
     pub fn net_obligation(env: Env, from: Address, to: Address) -> i128 {
@@ -306,7 +358,7 @@ fn convert(env: &Env, amount: i128, rate: &Rational) -> i128 {
     let den = i128::from(rate.den);
     let scaled = amount
         .checked_mul(num)
-        .unwrap_or_else(|| panic_with_error!(env, SettlementError::ZeroRate));
+        .unwrap_or_else(|| panic_with_error!(env, SettlementError::Overflow));
     scaled / den
 }
 

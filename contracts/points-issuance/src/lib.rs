@@ -58,6 +58,7 @@ pub enum IssuanceError {
     InvalidCap = 6,
     InvalidWindow = 7,
     InvalidRate = 8,
+    Overflow = 9,
 }
 
 // ---------------------------------------------------------------------------
@@ -176,7 +177,12 @@ impl PointsIssuance {
         let (window, issued_in_window) =
             read_window_state(&env, &merchant, &customer, cfg.cap_window_secs);
 
-        if issued_in_window + amount > cfg.cap {
+        // Checked arithmetic: `issued_in_window + amount` must not overflow
+        // i128 even when the admin configured an extreme cap.
+        let projected = issued_in_window
+            .checked_add(amount)
+            .unwrap_or_else(|| panic_with_error!(&env, IssuanceError::CapExceeded));
+        if projected > cfg.cap {
             env.events().publish(
                 (Symbol::new(&env, "CapReject"), merchant, customer),
                 (amount,),
@@ -195,7 +201,7 @@ impl PointsIssuance {
         );
 
         update_totals(&env, &merchant, |t| {
-            t.total_issued += amount;
+            t.total_issued = checked_add_i128(&env, t.total_issued, amount);
             t.purchase_count += 1;
         });
 
@@ -225,7 +231,7 @@ impl PointsIssuance {
         mint_points(&env, &cfg.token, &customer, amount);
 
         update_totals(&env, &merchant, |t| {
-            t.total_issued += amount;
+            t.total_issued = checked_add_i128(&env, t.total_issued, amount);
             t.granted_count += 1;
         });
 
@@ -237,14 +243,24 @@ impl PointsIssuance {
 
     /// Record a burn event + accounting for `merchant`.
     ///
-    /// Authorization: the settlement contract only. The settlement contract
-    /// physically burns the locked points from **its own vault balance** via
-    /// the token contract; this function keeps per-merchant burn accounting and
-    /// emits the canonical `Burned` event for the dashboard.
+    /// Authorization: the settlement contract (during cross-merchant
+    /// redemption) or the protocol admin (maintenance: retiring stale or
+    /// erroneous balances). The settlement contract physically burns the locked
+    /// points from **its own vault balance** via the token contract; this
+    /// function keeps per-merchant burn accounting and emits the canonical
+    /// `Burned` event for the dashboard. When a settlement contract is
+    /// configured it is the sole authorized caller; the admin gains a direct
+    /// burn lever while no settlement is configured (bootstrap / rotation).
     pub fn burn(env: Env, merchant: Address, holder: Address, amount: i128) {
-        require_settlement(&env);
         if amount <= 0 {
             panic_with_error!(&env, IssuanceError::ZeroAmount);
+        }
+
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        let settlement: Option<Address> = env.storage().instance().get(&DataKey::Settlement);
+        match settlement {
+            Some(s) => s.require_auth(),
+            None => admin.require_auth(),
         }
 
         let _: MerchantConfig = env
@@ -253,7 +269,9 @@ impl PointsIssuance {
             .get(&DataKey::MerchantConfig(merchant.clone()))
             .unwrap_or_else(|| panic_with_error!(&env, IssuanceError::NotRegistered));
 
-        update_totals(&env, &merchant, |t| t.total_burned += amount);
+        update_totals(&env, &merchant, |t| {
+            t.total_burned = checked_add_i128(&env, t.total_burned, amount);
+        });
         env.events()
             .publish((Symbol::new(&env, "Burned"), merchant, holder), (amount,));
     }
@@ -362,6 +380,11 @@ fn update_totals(env: &Env, merchant: &Address, f: impl FnOnce(&mut IssuanceTota
     env.storage()
         .persistent()
         .set(&DataKey::Totals(merchant.clone()), &t);
+}
+
+fn checked_add_i128(env: &Env, a: i128, b: i128) -> i128 {
+    a.checked_add(b)
+        .unwrap_or_else(|| panic_with_error!(env, IssuanceError::Overflow))
 }
 #[cfg(test)]
 mod test;

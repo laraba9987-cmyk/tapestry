@@ -1,11 +1,11 @@
 #![cfg(test)]
 
-use crate::{Rational, Settlement, SettlementClient, SettlementError, SettlementEvent};
+use crate::{RateView, Rational, Settlement, SettlementClient, SettlementError, SettlementEvent};
 use soroban_sdk::{
     testutils::{Address as _, Events as _},
-    Address, Env, String,
+    Address, Env, IntoVal, String, Symbol,
 };
-use tapestry_points_issuance::{PointsIssuance, PointsIssuanceClient};
+use tapestry_points_issuance::{IssuanceError, PointsIssuance, PointsIssuanceClient};
 use tapestry_token::{LoyaltyToken, LoyaltyTokenClient};
 
 struct Ctx {
@@ -120,12 +120,8 @@ fn set_and_read_rate() {
     register_bookshop(&ctx);
 
     set_rate(&ctx, 4, 5);
-    let rate: Rational = ctx
-        .settlement
-        .rate(&ctx.merchant_a, &ctx.merchant_b)
-        .unwrap();
-    assert_eq!(rate.num, 4);
-    assert_eq!(rate.den, 5);
+    let rate = ctx.settlement.rate(&ctx.merchant_a, &ctx.merchant_b);
+    assert_eq!(rate, RateView::Active(Rational { num: 4, den: 5 }));
 }
 
 #[test]
@@ -135,10 +131,10 @@ fn rate_is_directional() {
     register_bookshop(&ctx);
 
     set_rate(&ctx, 4, 5); // A->B
-    assert!(ctx
-        .settlement
-        .rate(&ctx.merchant_b, &ctx.merchant_a)
-        .is_none());
+    assert_eq!(
+        ctx.settlement.rate(&ctx.merchant_b, &ctx.merchant_a),
+        RateView::Unset
+    );
 }
 
 #[test]
@@ -158,6 +154,43 @@ fn rate_requires_admin_and_rejects_zero() {
             .set_rate(&ctx.merchant_a, &ctx.merchant_b, &4, &0)
     }));
     assert!(res.is_err(), "zero denominator should fail");
+}
+
+#[test]
+fn rate_view_reports_unset_for_never_set_pair() {
+    let ctx = new_ctx();
+    register_cafe(&ctx);
+    register_bookshop(&ctx);
+
+    assert_eq!(
+        ctx.settlement.rate(&ctx.merchant_a, &ctx.merchant_b),
+        RateView::Unset
+    );
+}
+
+#[test]
+fn disable_rate_marks_disabled_and_blocks_redeem() {
+    let ctx = new_ctx();
+    register_cafe(&ctx);
+    register_bookshop(&ctx);
+    set_rate(&ctx, 4, 5);
+    ctx.settlement
+        .disable_rate(&ctx.merchant_a, &ctx.merchant_b);
+
+    assert_eq!(
+        ctx.settlement.rate(&ctx.merchant_a, &ctx.merchant_b),
+        RateView::Disabled
+    );
+
+    // Redemption on a disabled route reverts (NoRate) rather than converting.
+    give_cafe(&ctx, 100);
+    let vault = ctx.settlement_id.clone();
+    ctx.token_a_client.approve(&ctx.customer, &vault, &100, &0);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ctx.settlement
+            .redeem(&ctx.customer, &ctx.merchant_a, &ctx.merchant_b, &100)
+    }));
+    assert!(res.is_err(), "redeem on a disabled route should fail");
 }
 
 // ---------------------------------------------------------------------------
@@ -265,6 +298,31 @@ fn redeem_fails_on_insufficient_allowance() {
             .redeem(&ctx.customer, &ctx.merchant_a, &ctx.merchant_b, &50)
     }));
     assert!(res.is_err(), "redeem beyond allowance should fail");
+}
+
+#[test]
+fn redeem_rejects_unregistered_to_merchant() {
+    let ctx = new_ctx();
+    register_cafe(&ctx);
+    set_rate(&ctx, 1, 1);
+    give_cafe(&ctx, 100);
+
+    // merchant_b is never registered: redeem must fail up-front.
+    let vault = ctx.settlement_id.clone();
+    ctx.token_a_client.approve(&ctx.customer, &vault, &100, &0);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ctx.settlement
+            .redeem(&ctx.customer, &ctx.merchant_a, &ctx.merchant_b, &100)
+    }));
+    assert!(
+        res.is_err(),
+        "redeem to an unregistered merchant should fail"
+    );
+
+    // No state was touched: the from-points stay with the customer and the
+    // vault never received them.
+    assert_eq!(ctx.token_a_client.balance(&ctx.customer), 100);
+    assert_eq!(ctx.token_a_client.balance(&ctx.settlement_id), 0);
 }
 
 #[test]
@@ -379,6 +437,31 @@ fn burn_vault_fails_if_vault_empty() {
 }
 
 #[test]
+fn burn_vault_requires_admin() {
+    let ctx = new_ctx();
+    register_cafe(&ctx);
+    register_bookshop(&ctx);
+    set_rate(&ctx, 1, 1);
+    give_cafe(&ctx, 100);
+
+    let vault = ctx.settlement_id.clone();
+    ctx.token_a_client.approve(&ctx.customer, &vault, &100, &0);
+    ctx.settlement
+        .redeem(&ctx.customer, &ctx.merchant_a, &ctx.merchant_b, &100);
+
+    // Clear mocked auths: without the admin's authorization the vault burn
+    // must be rejected (NotAuthorized).
+    ctx.env.set_auths(&[]);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ctx.settlement.burn_vault(&ctx.merchant_a, &10)
+    }));
+    assert!(res.is_err(), "burn_vault without admin auth should fail");
+
+    // Vault untouched.
+    assert_eq!(ctx.token_a_client.balance(&vault), 100);
+}
+
+#[test]
 fn views_are_populated() {
     let ctx = new_ctx();
     assert_eq!(ctx.settlement.admin(), ctx.settlement_admin);
@@ -397,4 +480,90 @@ fn error_codes_reasonable() {
     let _ = SettlementError::NoRate;
     let _ = SettlementError::ZeroConversion;
     let _ = SettlementError::Oversettlement;
+    let _ = SettlementError::Overflow;
+}
+
+// ---------------------------------------------------------------------------
+// Overflow hardening (issue #5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn convert_overflow_reports_overflow_error() {
+    let ctx = new_ctx();
+    register_cafe(&ctx);
+    register_bookshop(&ctx);
+    set_rate(&ctx, 2, 1);
+
+    // amount * num overflows i128. The rate is valid, so the error must be
+    // Overflow, never ZeroRate.
+    let res = ctx.env.try_invoke_contract::<i128, SettlementError>(
+        &ctx.settlement_id,
+        &Symbol::new(&ctx.env, "redeem"),
+        soroban_sdk::vec![
+            &ctx.env,
+            ctx.customer.clone().into_val(&ctx.env),
+            ctx.merchant_a.clone().into_val(&ctx.env),
+            ctx.merchant_b.clone().into_val(&ctx.env),
+            i128::MAX.into_val(&ctx.env)
+        ],
+    );
+    match res {
+        Err(Ok(SettlementError::Overflow)) => {}
+        other => panic!("expected Overflow, got {:?}", other),
+    }
+}
+
+#[test]
+fn accumulators_cannot_overflow_silently() {
+    let ctx = new_ctx();
+    ctx.issuance
+        .register_merchant(&ctx.merchant_a, &ctx.token_a, &i128::MAX, &86400);
+    ctx.issuance
+        .register_merchant(&ctx.merchant_b, &ctx.token_b, &i128::MAX, &86400);
+    set_rate(&ctx, 1, 1);
+
+    let vault = ctx.settlement_id.clone();
+
+    // Push the per-merchant totals to i128::MAX - 1 via one near-max redemption.
+    give_cafe(&ctx, i128::MAX - 1);
+    ctx.token_a_client
+        .approve(&ctx.customer, &vault, &(i128::MAX - 1), &0);
+    ctx.settlement.redeem(
+        &ctx.customer,
+        &ctx.merchant_a,
+        &ctx.merchant_b,
+        &(i128::MAX - 1),
+    );
+    assert_eq!(
+        ctx.issuance.totals(&ctx.merchant_b).unwrap().total_issued,
+        i128::MAX - 1
+    );
+
+    // A further credit on the same merchant (grief via repeated near-max
+    // redemptions) would overflow the totals accumulator. It must revert with
+    // Overflow instead of silently wrapping. Since the per-merchant totals are
+    // always >= the obligation of any single pair, this also protects the
+    // obligation ledger from ever overflowing through the redemption path.
+    let other = Address::generate(&ctx.env);
+    let res = ctx.env.try_invoke_contract::<(), IssuanceError>(
+        &ctx.issuance_id,
+        &Symbol::new(&ctx.env, "credit"),
+        soroban_sdk::vec![
+            &ctx.env,
+            ctx.merchant_b.clone().into_val(&ctx.env),
+            other.clone().into_val(&ctx.env),
+            5i128.into_val(&ctx.env)
+        ],
+    );
+    match res {
+        Err(Ok(IssuanceError::Overflow)) => {}
+        other => panic!("expected Overflow, got {:?}", other),
+    }
+
+    // The full redemption attempt is reverted atomically as well.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ctx.settlement
+            .redeem(&other, &ctx.merchant_a, &ctx.merchant_b, &5)
+    }));
+    assert!(res.is_err(), "near-max grief redemption should revert");
 }

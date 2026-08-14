@@ -58,7 +58,7 @@ merchant tokens (each `LoyaltyToken` is deployed with `admin = points-issuance`)
 | `set_cap(merchant, cap, cap_window_secs)` | protocol `admin` | adjusts anti-abuse policy |
 | `issue(merchant, customer, amount)` | `merchant` address *or* protocol `admin` | mint customer points subject to the window cap |
 | `credit(merchant, customer, amount)` | settlement contract address | used by settlement during cross-merchant redemption to mint the *receiving* merchant's points |
-| `burn(merchant, customer, amount)` | settlement contract address | mirrored burnout during redemption |
+| `burn(merchant, holder, amount)` | settlement contract address, or protocol `admin` when no settlement is configured | burnout accounting during redemption; admin maintenance lever for retiring stale/erroneous balances (bootstrap/rotation) |
 | `token_addr(merchant)` / `cap(merchant)` / `totals(merchant)` | any (view) | dashboards read balances here |
 | `issued_this_window(merchant, customer)` | any (view) | remaining spendable under the cap |
 
@@ -70,9 +70,12 @@ Owns conversion rules and the inter-merchant net-obligation ledger.
 |---|---|---|
 | `initialize(issuance_addr, admin)` | – | bootstrap |
 | `set_rate(from, to, num, den)` | `admin` | set/update the conversion rate (see conversion-rules.md) |
-| `redeem(customer, from, to, amount)` | `customer` | cross-merchant redemption (pull→convert→credit) |
+| `disable_rate(from, to)` | `admin` | explicitly disable a conversion route; `rate` reports `Disabled` and `redeem` reverts with `NoRate` |
+| `redeem(customer, from, to, amount)` | `customer` | cross-merchant redemption (pull→convert→credit); both merchants must be registered |
+| `burn_vault(merchant, amount)` | `admin` | destroy locked vault points backing redemptions |
 | `settle(from, to, paid_amount)` | `admin` | mark a pair's obligation partially/fully settled |
-| `rate(from, to)` / `net_obligation(from, to)` | view | dashboards |
+| `rate(from, to)` | view | returns `RateView::{Unset, Disabled, Active(Rational)}` so callers can distinguish never-set from explicitly disabled |
+| `net_obligation(from, to)` | view | running inter-merchant debt |
 
 ### LoyaltyToken (`contracts/token`) — SEP-41
 
@@ -130,7 +133,39 @@ party can mint or destroy coalition points.
 ## Failure & edge handling
 
 - Over-cap issuance → transaction fails with dedicated error codes, `CapReject` event.
-- Unknown merchant / unregistered pair → errors (see per-contract `PanicError` enums).
+- Unknown merchant / unregistered pair → errors (see per-contract `PanicError` enums). `redeem`
+  validates **both** `from_merchant` and `to_merchant` up-front (`UnknownMerchant`).
 - Insufficient balance → underlying SEP-41 `transfer` fails.
 - Rounding: conversion truncates toward zero (`amount * num / den`), always favoring the
   redeeming merchant; converted = 0 is rejected to avoid no-op redemptions.
+- Arithmetic overflow: all amount accumulation uses checked arithmetic and reverts with an
+  `Overflow` error rather than silently wrapping — `convert()`'s `amount * num` product, the
+  net-obligation ledger, per-merchant issuance totals, and the window cap projection.
+  `convert()` therefore never reports `ZeroRate` for an overflow.
+- Conversion routes can be explicitly disabled via `disable_rate`; a disabled or never-set
+  route is indistinguishable at redemption time (both revert with `NoRate`) but the `rate`
+  view distinguishes them via `RateView`.
+
+### Error codes
+
+| Contract | Code | Variant |
+|---|---|---|
+| points-issuance | 1 | `NotAuthorized` |
+| points-issuance | 2 | `NotRegistered` |
+| points-issuance | 3 | `ZeroAmount` |
+| points-issuance | 4 | `NegativeAmount` |
+| points-issuance | 5 | `CapExceeded` |
+| points-issuance | 6 | `InvalidCap` |
+| points-issuance | 7 | `InvalidWindow` |
+| points-issuance | 8 | `InvalidRate` |
+| points-issuance | 9 | `Overflow` |
+| settlement | 1 | `NotAuthorized` |
+| settlement | 2 | `NoRate` |
+| settlement | 3 | `ZeroRate` |
+| settlement | 4 | `NegativeAmount` |
+| settlement | 5 | `ZeroAmount` |
+| settlement | 6 | `ZeroConversion` |
+| settlement | 7 | `UnknownMerchant` |
+| settlement | 8 | `NotInitialized` |
+| settlement | 9 | `Oversettlement` |
+| settlement | 10 | `Overflow` |

@@ -10,6 +10,7 @@ use tapestry_token::{LoyaltyToken, LoyaltyTokenClient};
 /// Bounded helper context.
 struct Ctx {
     env: Env,
+    admin: Address,
     merchant_a: Address,
     merchant_b: Address,
     customer: Address,
@@ -64,6 +65,7 @@ fn new_ctx() -> Ctx {
 
     Ctx {
         env,
+        admin,
         merchant_a,
         merchant_b,
         customer,
@@ -325,6 +327,81 @@ fn burn_records_totals() {
         ctx.issuance.burn(&ctx.merchant_a, &ctx.customer, &(-1))
     }));
     assert!(res.is_err(), "negative burn should fail");
+}
+
+#[test]
+fn admin_can_burn_when_no_settlement() {
+    let ctx = new_ctx();
+    register_cafe(&ctx, 100, 86400);
+    ctx.issuance.issue(&ctx.merchant_a, &ctx.customer, &100);
+    assert_eq!(ctx.token_a_client.balance(&ctx.customer), 100);
+
+    // No settlement configured: the protocol admin is the sanctioned burner.
+    let mock = soroban_sdk::testutils::MockAuth {
+        address: &ctx.admin,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &ctx.issuance_id,
+            fn_name: "burn",
+            args: (ctx.merchant_a.clone(), ctx.customer.clone(), 40i128).into_val(&ctx.env),
+            sub_invokes: &[],
+        },
+    };
+    ctx.env.mock_auths(&[mock]);
+    ctx.issuance.burn(&ctx.merchant_a, &ctx.customer, &40);
+    let totals = ctx.issuance.totals(&ctx.merchant_a).unwrap();
+    assert_eq!(totals.total_burned, 40);
+}
+
+#[test]
+fn settlement_can_still_burn() {
+    let ctx = new_ctx();
+    register_cafe(&ctx, 100, 86400);
+    let settlement = Address::generate(&ctx.env);
+    ctx.issuance.set_settlement(&settlement);
+    ctx.issuance.issue(&ctx.merchant_a, &ctx.customer, &100);
+
+    // The settlement contract remains the authorized burner when configured.
+    let mock = soroban_sdk::testutils::MockAuth {
+        address: &settlement,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &ctx.issuance_id,
+            fn_name: "burn",
+            args: (ctx.merchant_a.clone(), ctx.customer.clone(), 40i128).into_val(&ctx.env),
+            sub_invokes: &[],
+        },
+    };
+    ctx.env.mock_auths(&[mock]);
+    ctx.issuance.burn(&ctx.merchant_a, &ctx.customer, &40);
+    let totals = ctx.issuance.totals(&ctx.merchant_a).unwrap();
+    assert_eq!(totals.total_burned, 40);
+}
+
+#[test]
+fn burn_rejects_unauthorized_third_party() {
+    let ctx = new_ctx();
+    register_cafe(&ctx, 100, 86400);
+    let settlement = Address::generate(&ctx.env);
+    ctx.issuance.set_settlement(&settlement);
+
+    // A random address is neither the settlement contract nor the admin.
+    let attacker = Address::generate(&ctx.env);
+    let mock = soroban_sdk::testutils::MockAuth {
+        address: &attacker,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &ctx.issuance_id,
+            fn_name: "burn",
+            args: (ctx.merchant_a.clone(), ctx.customer.clone(), 40i128).into_val(&ctx.env),
+            sub_invokes: &[],
+        },
+    };
+    ctx.env.mock_auths(&[mock]);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ctx.issuance.burn(&ctx.merchant_a, &ctx.customer, &40)
+    }));
+    assert!(
+        res.is_err(),
+        "third-party burn should be rejected with NotAuthorized"
+    );
 }
 
 // ---------------------------------------------------------------------------
