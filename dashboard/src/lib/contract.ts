@@ -80,6 +80,69 @@ export async function invokeContract({ contractId, method, args, signerSecret }:
   );
 }
 
+interface InvokeOp {
+  contractId: string;
+  method: string;
+  args: Array<{ type: string; value: unknown }>;
+}
+
+export type { InvokeOptions };
+
+function contractOp(op: InvokeOp) {
+  const contract = new Contract(op.contractId);
+  const scArgs = op.args.map((a) =>
+    a.type === 'address'
+      ? new Address(a.value as string).toScVal()
+      : nativeToScVal(a.value, { type: a.type as any })
+  );
+  return contract.call(op.method, ...scArgs);
+}
+
+// Sign and submit a single transaction containing several contract operations.
+// Used to make approval + settlement atomic (either both succeed or neither),
+// removing the race where an allowance is left dangling on failure.
+export async function invokeMulti(ops: InvokeOp[], signerSecret: string) {
+  const { kp } = await getAccount(signerSecret);
+  const source = await server.getAccount(kp.publicKey());
+  const txBuilder = new TransactionBuilder(source, {
+    fee: '200000',
+    networkPassphrase: Networks.TESTNET,
+  });
+  for (const op of ops) {
+    txBuilder.addOperation(contractOp(op));
+  }
+  const tx = txBuilder.setTimeout(30).build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) {
+    throw new Error(`Simulation error: ${sim.error}`);
+  }
+
+  let prepared = tx;
+  if (sim.result?.auth?.length) {
+    prepared = await server.prepareTransaction(tx);
+  }
+  prepared.sign(kp);
+
+  const send = await server.sendTransaction(prepared as any);
+  if (send.status !== 'PENDING') {
+    throw new Error(`Send failed: ${JSON.stringify(send)}`);
+  }
+  let result = await server.getTransaction(send.hash);
+  for (let i = 0; i < 12 && result.status === 'NOT_FOUND'; i++) {
+    await new Promise((r) => setTimeout(r, 3000));
+    result = await server.getTransaction(send.hash);
+  }
+  if (result.status === rpc.Api.GetTransactionStatus.SUCCESS) {
+    return { hash: result.txHash, events: result.events ?? [] };
+  }
+  throw new Error(
+    `Transaction ${send.hash} ${result.status}: ${JSON.stringify(
+      (result as any).resultXdr?.toXDR?.().toString?.('base64') ?? ''
+    )}`
+  );
+}
+
 // Read-only view (no signing needed beyond a fee account for simulation)
 export async function readContract<T = unknown>(
   contractId: string,

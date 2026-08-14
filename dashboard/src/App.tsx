@@ -5,14 +5,13 @@ import {
   SETTLEMENT,
 } from './config';
 import {
-  approve,
+  approveAndRedeem,
   getBalances,
   getCap,
   getHistory,
   getNetObligation,
   getRate,
   issuePoints,
-  redeem,
   setRate,
   type RateView,
 } from './lib/api';
@@ -173,13 +172,12 @@ function RedeemPanel({ busy, setBusy, setToast }: PanelProps) {
   const doRedeem = async () => {
     setBusy(true);
     try {
-      // 1. approval: customer -> settlement spender on Cafe A (the "from" token)
-      await approve(CUSTOMER_ADDRESS, SETTLEMENT, Number(amount));
-      // 2. redeem through settlement
-      const res = await redeem(CUSTOMER_ADDRESS, fromM, toM, Number(amount));
+      // Atomic approve + redeem in one transaction: on failure the allowance is
+      // never left dangling, on success it is consumed to 0 naturally.
+      const res = await approveAndRedeem(CUSTOMER_ADDRESS, fromM, toM, Number(amount));
       setToast({
         kind: 'ok',
-        msg: `Redeemed: ${amount} Cafe A → ${estOut} Bookshop B · tx ${res.hash.slice(0, 10)}…`,
+        msg: `Redeemed atomically: ${amount} Cafe A → ${estOut} Bookshop B · tx ${res.hash.slice(0, 10)}…`,
       });
       setRefresh((x) => x + 1);
     } catch (e) {

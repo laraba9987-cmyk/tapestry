@@ -1,4 +1,4 @@
-import { invokeContract, readContract } from './contract';
+import { invokeContract, invokeMulti, readContract } from './contract';
 import {
   POINTS_ISSUANCE,
   SETTLEMENT,
@@ -93,6 +93,57 @@ export type RateView =
   | { kind: 'unset' }
   | { kind: 'disabled' }
   | { kind: 'active'; num: number; den: number };
+
+export async function tokenAddrFor(merchant: string): Promise<string> {
+  const addr = await readContract<string>(
+    POINTS_ISSUANCE,
+    'token_addr',
+    [{ type: 'address', value: merchant }],
+    SECRETS.customer
+  );
+  if (!addr) {
+    throw new Error(`No token registered for merchant ${merchant}`);
+  }
+  return addr;
+}
+
+// Approve + redeem in a single transaction. If the redeem leg fails, the whole
+// transaction reverts and the allowance is never left dangling (no stray
+// allowance with `amount > 0`). On success the allowance is consumed to 0
+// naturally, so no post-revoke is required.
+export async function approveAndRedeem(
+  customer: string,
+  fromMerchant: string,
+  toMerchant: string,
+  amount: number
+) {
+  const token = await tokenAddrFor(fromMerchant);
+  return invokeMulti(
+    [
+      {
+        contractId: token,
+        method: 'approve',
+        args: [
+          { type: 'address', value: customer },
+          { type: 'address', value: SETTLEMENT },
+          { type: 'i128', value: amount },
+          { type: 'u32', value: 0 },
+        ],
+      },
+      {
+        contractId: SETTLEMENT,
+        method: 'redeem',
+        args: [
+          { type: 'address', value: customer },
+          { type: 'address', value: fromMerchant },
+          { type: 'address', value: toMerchant },
+          { type: 'i128', value: amount },
+        ],
+      },
+    ],
+    SECRETS.customer
+  );
+}
 
 export async function getRate(from: string, to: string): Promise<RateView> {
   const rate = await readContract<any>(

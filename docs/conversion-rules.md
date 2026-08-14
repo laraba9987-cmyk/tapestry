@@ -13,6 +13,10 @@ amount_out = floor(amount_in * num / den)
 ```
 
 - Both `num` and `den` are `u32`; `den` must be non-zero.
+- **Supply-inflation bound:** `num <= den` (rate at most 1:1). A rate above 1:1
+  is rejected with `InvalidRate`, because it would let `credit` mint more
+  receiving-merchant points than were locked at redemption time — settlement
+  stays value-conserving.
 - Truncation toward zero (floor for positive amounts) — no rounding up.
 - If `amount_out == 0`, the redemption is rejected with
   `ZeroConversion` to avoid no-op / dust transactions.
@@ -101,6 +105,13 @@ amount)`, called by the admin. This:
 
 1. `from_token.burn(vault, amount)` on the token itself (real supply decrease),
 2. `issuance.burn(merchant, vault, amount)` for accounting + events.
+
+The token burned is the one **pinned when the merchant's points were first
+locked into the vault** (`VaultToken(merchant)`), never a token re-resolved at
+burn time. Combined with the points-issuance guard that a merchant's token
+becomes immutable once it has issuance activity, an admin reassigning a
+merchant's token can never make `burn_vault` target a token the vault does not
+hold.
 
 Burning settles the "future obligation" the issuing merchant implicitly holds
 by having its spent points parked in the vault — the points are retired rather

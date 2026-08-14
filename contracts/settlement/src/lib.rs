@@ -31,6 +31,11 @@ pub enum DataKey {
     EventIndex,
     /// Bounded ring buffer of `SettlementEvent`, newest first.
     History(Address), // keyed by customer for per-customer history
+    /// The token `merchant`'s points were locked into the vault with, pinned on
+    /// the first redemption. `burn_vault` must burn against this token (never
+    /// a re-resolved one) so a later admin reassignment cannot target the
+    /// wrong token.
+    VaultToken(Address), // merchant -> token address
 }
 
 #[contracttype]
@@ -75,9 +80,18 @@ pub enum SettlementError {
     NotInitialized = 8,
     Oversettlement = 9,
     Overflow = 10,
+    InvalidRate = 11,
+    NoVaultToken = 12,
 }
 
 const HISTORY_LIMIT: usize = 25;
+
+/// Number of ledgers each persistent key (`History`, `Obligation`,
+/// `VaultToken`) is kept alive after its last write. Persistent entries are
+/// never deleted on expiry (they are restored at the protocol minimum TTL), so
+/// refreshing to a bounded lifetime stops stale keys from accruing rent at the
+/// maximum rate while they remain in use.
+const STORAGE_TTL: u32 = 1_000_000;
 
 // ---------------------------------------------------------------------------
 // Contract
@@ -98,6 +112,10 @@ impl Settlement {
     /// converts to `num / den` points of `to_merchant`.
     ///
     /// Example: Café-A -> Bookshop-B at 0.8 means num=4, den=5.
+    ///
+    /// Supply-inflation bound: `num <= den` (rate at most 1:1) is enforced so
+    /// that `credit` can never mint more receiving-merchant points than were
+    /// locked at redemption time — the settlement path stays value-conserving.
     pub fn set_rate(env: Env, from: Address, to: Address, num: u32, den: u32) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         admin.require_auth();
@@ -107,6 +125,9 @@ impl Settlement {
         }
         if num == 0 || den == 0 {
             panic_with_error!(&env, SettlementError::ZeroRate);
+        }
+        if num > den {
+            panic_with_error!(&env, SettlementError::InvalidRate);
         }
 
         let rate = Rational { num, den };
@@ -135,6 +156,7 @@ impl Settlement {
         }
         let remaining = current - paid_amount;
         env.storage().persistent().set(&key, &remaining);
+        refresh_ttl(&env, &key);
 
         env.events().publish(
             (Symbol::new(&env, "Reconciled"), from, to),
@@ -149,7 +171,10 @@ impl Settlement {
     ///
     /// Authorization: protocol admin only. Burning drains the liability
     /// backing the net-obligation ledger, so it must never be reachable by an
-    /// arbitrary caller.
+    /// arbitrary caller. The token is the one pinned at first redemption
+    /// (`VaultToken`), never a freshly re-resolved address, so an admin
+    /// reassigning a merchant's token cannot make `burn_vault` target a token
+    /// the vault does not hold.
     pub fn burn_vault(env: Env, merchant: Address, amount: i128) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         admin.require_auth();
@@ -159,7 +184,11 @@ impl Settlement {
             panic_with_error!(&env, SettlementError::ZeroAmount);
         }
 
-        let token: Address = token_for(&env, &issuance, &merchant);
+        let token: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VaultToken(merchant.clone()))
+            .unwrap_or_else(|| panic_with_error!(&env, SettlementError::NoVaultToken));
         let vault = env.current_contract_address();
 
         env.invoke_contract::<()>(
@@ -226,8 +255,24 @@ impl Settlement {
 
         // 1. Resolve BOTH merchant tokens up front. An unregistered merchant
         //    (from or to) must fail consistently with `UnknownMerchant` before
-        //    any state is touched, so the error class is symmetric.
-        let from_token: Address = token_for(&env, &issuance, &from_merchant);
+        //    any state is touched, so the error class is symmetric. The
+        //    from-merchant token is pinned on the first redemption so the vault
+        //    always locks (and later burns) the same token.
+        let from_token: Address = match env
+            .storage()
+            .persistent()
+            .get(&DataKey::VaultToken(from_merchant.clone()))
+        {
+            Some(t) => t,
+            None => {
+                let t = token_for(&env, &issuance, &from_merchant);
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::VaultToken(from_merchant.clone()), &t);
+                refresh_ttl(&env, &DataKey::VaultToken(from_merchant.clone()));
+                t
+            }
+        };
         let _to_token: Address = token_for(&env, &issuance, &to_merchant);
 
         let vault = env.current_contract_address();
@@ -264,6 +309,7 @@ impl Settlement {
             .checked_add(converted)
             .unwrap_or_else(|| panic_with_error!(&env, SettlementError::Overflow));
         env.storage().persistent().set(&obl_key, &updated);
+        refresh_ttl(&env, &obl_key);
 
         // 4. History + event.
         let seq = next_seq(&env);
@@ -399,9 +445,18 @@ fn push_history(env: &Env, customer: &Address, event: &SettlementEvent) {
     if history.len() > HISTORY_LIMIT as u32 {
         history.pop_back();
     }
+    let key = DataKey::History(customer.clone());
+    env.storage().persistent().set(&key, &history);
+    refresh_ttl(env, &key);
+}
+
+/// Refresh the TTL of a persistent key to a bounded lifetime after a write, so
+/// in-use keys keep a long life while abandoned keys stop accruing rent at the
+/// maximum rate.
+fn refresh_ttl(env: &Env, key: &DataKey) {
     env.storage()
         .persistent()
-        .set(&DataKey::History(customer.clone()), &history);
+        .extend_ttl(key, STORAGE_TTL, STORAGE_TTL);
 }
 #[cfg(test)]
 mod test;

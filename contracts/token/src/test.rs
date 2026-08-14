@@ -1,8 +1,8 @@
 #![cfg(test)]
 
 use soroban_sdk::{
-    testutils::{Address as _, Events as _},
-    Address, Env, String,
+    testutils::{Address as _, Events as _, Ledger as _},
+    Address, Env, IntoVal, String,
 };
 
 use crate::{LoyaltyToken, LoyaltyTokenClient};
@@ -138,6 +138,126 @@ fn approve_allowance_transfer_from() {
 
     client.transfer_from(&bob, &alice, &Address::generate(&env), &20i128);
     assert_eq!(client.allowance(&alice, &bob), 30);
+}
+
+#[test]
+fn unexpired_allowance_still_transfers() {
+    let (env, admin, alice) = setup();
+    let id = env.register(
+        LoyaltyToken,
+        (
+            &admin,
+            String::from_str(&env, "Cafe"),
+            String::from_str(&env, "CAFE"),
+            7u32,
+        ),
+    );
+    let client = LoyaltyTokenClient::new(&env, &id);
+    let bob = Address::generate(&env);
+
+    env.mock_all_auths();
+    client.mint(&alice, &100i128);
+
+    let current = env.ledger().sequence();
+    client.approve(&alice, &bob, &50i128, &(current + 10));
+
+    // Before expiry the allowance is live and consumable.
+    client.transfer_from(&bob, &alice, &Address::generate(&env), &20i128);
+    assert_eq!(client.allowance(&alice, &bob), 30);
+}
+
+#[test]
+fn expired_allowance_transfer_from_surfaces_allowance_expired() {
+    let (env, admin, alice) = setup();
+    let id = env.register(
+        LoyaltyToken,
+        (
+            &admin,
+            String::from_str(&env, "Cafe"),
+            String::from_str(&env, "CAFE"),
+            7u32,
+        ),
+    );
+    let client = LoyaltyTokenClient::new(&env, &id);
+    let bob = Address::generate(&env);
+    let target = Address::generate(&env);
+
+    env.mock_all_auths();
+    client.mint(&alice, &100i128);
+
+    let current = env.ledger().sequence();
+    client.approve(&alice, &bob, &50i128, &(current + 1));
+
+    // Roll the ledger past the expiry: the allowance now reads 0...
+    env.ledger().set_sequence_number(current + 2);
+    assert_eq!(client.allowance(&alice, &bob), 0);
+
+    // ...and transfer_from must surface the expiry (not a generic
+    // InsufficientAllowance) so the cause is distinguishable.
+    let res = env.try_invoke_contract::<(), crate::TokenError>(
+        &id,
+        &soroban_sdk::Symbol::new(&env, "transfer_from"),
+        soroban_sdk::vec![
+            &env,
+            bob.clone().into_val(&env),
+            alice.clone().into_val(&env),
+            target.clone().into_val(&env),
+            10i128.into_val(&env),
+        ],
+    );
+    assert_eq!(res, Err(Ok(crate::TokenError::AllowanceExpired)));
+
+    // An insufficient-but-unexpired allowance still reports
+    // InsufficientAllowance.
+    client.approve(&alice, &bob, &50i128, &0u32);
+    let res = env.try_invoke_contract::<(), crate::TokenError>(
+        &id,
+        &soroban_sdk::Symbol::new(&env, "transfer_from"),
+        soroban_sdk::vec![
+            &env,
+            bob.into_val(&env),
+            alice.into_val(&env),
+            target.into_val(&env),
+            1000i128.into_val(&env),
+        ],
+    );
+    assert_eq!(res, Err(Ok(crate::TokenError::InsufficientAllowance)));
+}
+
+#[test]
+fn expired_allowance_burn_from_matches_transfer_from() {
+    let (env, admin, alice) = setup();
+    let id = env.register(
+        LoyaltyToken,
+        (
+            &admin,
+            String::from_str(&env, "Cafe"),
+            String::from_str(&env, "CAFE"),
+            7u32,
+        ),
+    );
+    let client = LoyaltyTokenClient::new(&env, &id);
+    let bob = Address::generate(&env);
+
+    env.mock_all_auths();
+    client.mint(&alice, &100i128);
+
+    let current = env.ledger().sequence();
+    client.approve(&alice, &bob, &50i128, &(current + 1));
+    env.ledger().set_sequence_number(current + 2);
+
+    // burn_from behaves identically to transfer_from on an expired allowance.
+    let res = env.try_invoke_contract::<(), crate::TokenError>(
+        &id,
+        &soroban_sdk::Symbol::new(&env, "burn_from"),
+        soroban_sdk::vec![
+            &env,
+            bob.clone().into_val(&env),
+            alice.clone().into_val(&env),
+            10i128.into_val(&env),
+        ],
+    );
+    assert_eq!(res, Err(Ok(crate::TokenError::AllowanceExpired)));
 }
 
 #[test]

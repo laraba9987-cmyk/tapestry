@@ -2,6 +2,7 @@
 
 use crate::{RateView, Rational, Settlement, SettlementClient, SettlementError, SettlementEvent};
 use soroban_sdk::{
+    testutils::storage::Persistent,
     testutils::{Address as _, Events as _},
     Address, Env, IntoVal, String, Symbol,
 };
@@ -191,6 +192,30 @@ fn disable_rate_marks_disabled_and_blocks_redeem() {
             .redeem(&ctx.customer, &ctx.merchant_a, &ctx.merchant_b, &100)
     }));
     assert!(res.is_err(), "redeem on a disabled route should fail");
+}
+
+#[test]
+fn set_rate_rejects_inflationary_rate() {
+    let ctx = new_ctx();
+    register_cafe(&ctx);
+    register_bookshop(&ctx);
+
+    // num > den would let `credit` mint more receiving-merchant points than
+    // were locked at redemption time — settlement must stay value-conserving.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ctx.settlement
+            .set_rate(&ctx.merchant_a, &ctx.merchant_b, &6, &5)
+    }));
+    assert!(res.is_err(), "rate above 1:1 should be rejected");
+
+    // 1:1 and below remain valid.
+    ctx.settlement
+        .set_rate(&ctx.merchant_a, &ctx.merchant_b, &1, &1);
+    let rate = match ctx.settlement.rate(&ctx.merchant_a, &ctx.merchant_b) {
+        RateView::Active(r) => r,
+        _ => panic!("expected active rate"),
+    };
+    assert_eq!((rate.num, rate.den), (1, 1));
 }
 
 // ---------------------------------------------------------------------------
@@ -589,6 +614,74 @@ fn burn_vault_requires_admin() {
 }
 
 #[test]
+fn burn_vault_uses_the_token_locked_at_redemption() {
+    let ctx = new_ctx();
+    register_cafe(&ctx);
+    register_bookshop(&ctx);
+    set_rate(&ctx, 1, 1);
+    give_cafe(&ctx, 100);
+
+    let vault = ctx.settlement_id.clone();
+    ctx.token_a_client.approve(&ctx.customer, &vault, &100, &0);
+    ctx.settlement
+        .redeem(&ctx.customer, &ctx.merchant_a, &ctx.merchant_b, &100);
+
+    // Vault holds Cafe-A only; the bookshop token is not part of this vault.
+    assert_eq!(ctx.token_a_client.balance(&vault), 100);
+    assert_eq!(ctx.token_b_client.balance(&vault), 0);
+
+    // burn_vault targets the token pinned at redemption time (never a
+    // re-resolved one), so the bookshop token can never be drained.
+    ctx.settlement.burn_vault(&ctx.merchant_a, &40);
+    assert_eq!(ctx.token_a_client.balance(&vault), 60);
+    assert_eq!(ctx.token_b_client.balance(&vault), 0);
+
+    let totals = ctx.issuance.totals(&ctx.merchant_a).unwrap();
+    assert_eq!(totals.total_burned, 40);
+}
+
+#[test]
+fn history_and_obligation_ttl_refreshed_on_write() {
+    let ctx = new_ctx();
+    register_cafe(&ctx);
+    register_bookshop(&ctx);
+    set_rate(&ctx, 1, 1);
+    give_cafe(&ctx, 100);
+
+    let vault = ctx.settlement_id.clone();
+    ctx.token_a_client.approve(&ctx.customer, &vault, &100, &0);
+    ctx.settlement
+        .redeem(&ctx.customer, &ctx.merchant_a, &ctx.merchant_b, &100);
+
+    // After a write, the in-use persistent keys carry the bounded storage TTL
+    // instead of sitting at the protocol-minimum default of 4096.
+    let history_ttl = ctx.env.as_contract(&ctx.settlement_id, || {
+        ctx.env
+            .storage()
+            .persistent()
+            .get_ttl(&crate::DataKey::History(ctx.customer.clone()))
+    });
+    let obligation_ttl = ctx.env.as_contract(&ctx.settlement_id, || {
+        ctx.env
+            .storage()
+            .persistent()
+            .get_ttl(&crate::DataKey::Obligation(
+                ctx.merchant_a.clone(),
+                ctx.merchant_b.clone(),
+            ))
+    });
+    let vault_token_ttl = ctx.env.as_contract(&ctx.settlement_id, || {
+        ctx.env
+            .storage()
+            .persistent()
+            .get_ttl(&crate::DataKey::VaultToken(ctx.merchant_a.clone()))
+    });
+    assert_eq!(history_ttl, crate::STORAGE_TTL);
+    assert_eq!(obligation_ttl, crate::STORAGE_TTL);
+    assert_eq!(vault_token_ttl, crate::STORAGE_TTL);
+}
+
+#[test]
 fn views_are_populated() {
     let ctx = new_ctx();
     assert_eq!(ctx.settlement.admin(), ctx.settlement_admin);
@@ -619,10 +712,10 @@ fn convert_overflow_reports_overflow_error() {
     let ctx = new_ctx();
     register_cafe(&ctx);
     register_bookshop(&ctx);
-    set_rate(&ctx, 2, 1);
+    set_rate(&ctx, 2, 2);
 
-    // amount * num overflows i128. The rate is valid, so the error must be
-    // Overflow, never ZeroRate.
+    // amount * num overflows i128. The rate is valid (1:1), so the error must
+    // be Overflow, never ZeroRate.
     let res = ctx.env.try_invoke_contract::<i128, SettlementError>(
         &ctx.settlement_id,
         &Symbol::new(&ctx.env, "redeem"),

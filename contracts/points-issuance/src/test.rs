@@ -2,6 +2,7 @@
 
 use crate::{IssuanceTotals, PointsIssuance, PointsIssuanceClient};
 use soroban_sdk::{
+    testutils::storage::Persistent,
     testutils::{Address as _, Events as _, Ledger as _},
     Address, Env, IntoVal, String,
 };
@@ -141,6 +142,61 @@ fn set_cap_updates_config() {
     let cfg = ctx.issuance.merchant_config(&ctx.merchant_a).unwrap();
     assert_eq!(cfg.cap, 250);
     assert_eq!(cfg.cap_window_secs, 43200);
+}
+
+#[test]
+fn merchant_token_is_immutable_after_activity() {
+    let ctx = new_ctx();
+    register_cafe(&ctx, 1000, 86400);
+
+    // No activity yet: token may still be swapped before any points exist.
+    ctx.issuance
+        .register_merchant(&ctx.merchant_a, &ctx.token_b, &1000, &86400);
+    assert_eq!(
+        ctx.issuance.merchant_config(&ctx.merchant_a).unwrap().token,
+        ctx.token_b
+    );
+
+    // Issuing creates activity; the token becomes immutable from now on.
+    ctx.issuance.issue(&ctx.merchant_a, &ctx.customer, &10);
+
+    // Re-registering with a *different* token is rejected.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ctx.issuance
+            .register_merchant(&ctx.merchant_a, &ctx.token_a, &1000, &86400)
+    }));
+    assert!(res.is_err(), "token change after activity should fail");
+
+    // Re-registering with the *same* token (e.g. cap update) stays allowed.
+    ctx.issuance
+        .register_merchant(&ctx.merchant_a, &ctx.token_b, &2000, &86400);
+    let cfg = ctx.issuance.merchant_config(&ctx.merchant_a).unwrap();
+    assert_eq!(cfg.cap, 2000);
+    assert_eq!(cfg.token, ctx.token_b);
+}
+
+#[test]
+fn totals_and_config_ttl_refreshed_on_write() {
+    let ctx = new_ctx();
+    register_cafe(&ctx, 1000, 86400);
+    ctx.issuance.issue(&ctx.merchant_a, &ctx.customer, &100);
+
+    // In-use persistent keys carry the bounded storage TTL after a write,
+    // rather than sitting at the protocol-minimum default of 4096.
+    let totals_ttl = ctx.env.as_contract(&ctx.issuance_id, || {
+        ctx.env
+            .storage()
+            .persistent()
+            .get_ttl(&crate::DataKey::Totals(ctx.merchant_a.clone()))
+    });
+    let cfg_ttl = ctx.env.as_contract(&ctx.issuance_id, || {
+        ctx.env
+            .storage()
+            .persistent()
+            .get_ttl(&crate::DataKey::MerchantConfig(ctx.merchant_a.clone()))
+    });
+    assert_eq!(totals_ttl, crate::STORAGE_TTL);
+    assert_eq!(cfg_ttl, crate::STORAGE_TTL);
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +363,47 @@ fn expired_window_buckets_stop_counting() {
         LoyaltyTokenClient::new(&env, &token).balance(&customer),
         120
     );
+}
+
+#[test]
+fn stale_window_bucket_swept_when_new_bucket_opens() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let issuance_id = env.register(PointsIssuance, (&admin,));
+    let client = PointsIssuanceClient::new(&env, &issuance_id);
+    let merchant = generate_addresses(&env, 1)[0].clone();
+    let customer = generate_addresses(&env, 1)[0].clone();
+    let token = env.register(
+        LoyaltyToken,
+        (
+            &issuance_id,
+            String::from_str(&env, "Cafe"),
+            String::from_str(&env, "CAFE"),
+            2u32,
+        ),
+    );
+
+    // 1-second window => every new second is a fresh bucket.
+    client.register_merchant(&merchant, &token, &10, &1u64);
+    client.issue(&merchant, &customer, &5);
+
+    let w0 = env.ledger().timestamp();
+    let key0 = crate::DataKey::WindowIssued(merchant.clone(), customer.clone(), w0);
+    let has0 = env.as_contract(&issuance_id, || env.storage().temporary().has(&key0));
+    assert!(has0, "current bucket should exist");
+
+    // Advance exactly one window: writing the new bucket must drop the old one
+    // opportunistically instead of leaving it to expire on its own.
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1);
+    client.issue(&merchant, &customer, &3);
+
+    let w1 = w0 + 1;
+    let key1 = crate::DataKey::WindowIssued(merchant.clone(), customer.clone(), w1);
+    let has1 = env.as_contract(&issuance_id, || env.storage().temporary().has(&key1));
+    let has0_after = env.as_contract(&issuance_id, || env.storage().temporary().has(&key0));
+    assert!(has1, "new bucket should exist");
+    assert!(!has0_after, "stale previous bucket should be swept");
 }
 
 // ---------------------------------------------------------------------------
