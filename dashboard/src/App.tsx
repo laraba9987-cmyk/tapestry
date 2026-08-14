@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   CUSTOMER_ADDRESS,
   MERCHANTS,
+  POINTS_DECIMALS,
   SETTLEMENT,
 } from './config';
 import {
@@ -85,6 +86,11 @@ export default function App() {
 
 /* ---------------------------------- panels --------------------------------- */
 
+// Raw on-chain balance -> human "points" using the canonical decimals.
+function points(v: string | number): string {
+  return (Number(v) / 10 ** POINTS_DECIMALS).toFixed(POINTS_DECIMALS);
+}
+
 function Panel({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="rounded-lg border border-slate-800 p-4">
@@ -143,8 +149,8 @@ function Balances({ refresh }: { refresh: number }) {
           {Object.entries(rows).map(([addr, r]) => (
             <tr key={addr} className="border-t border-slate-800">
               <td className="py-1">{nameOf(addr)}</td>
-              <td>{r.a}</td>
-              <td>{r.b}</td>
+              <td>{points(r.a)}</td>
+              <td>{points(r.b)}</td>
             </tr>
           ))}
         </tbody>
@@ -166,15 +172,21 @@ function RedeemPanel({ busy, setBusy, setToast }: PanelProps) {
       .catch((e) => setToast({ kind: 'err', msg: String(e) }));
   }, [fromM, toM]);
 
+  // Human "points" input is scaled to raw on-chain units (10^decimals) before
+  // invoking; the expected-out preview is scaled back for display.
+  const rawAmount = Math.round(Number(amount) * 10 ** POINTS_DECIMALS);
   const estOut =
-    rate.kind === 'active' && Number(amount) ? Math.floor((Number(amount) * rate.num) / rate.den) : 0;
+    rate.kind === 'active' && rawAmount
+      ? Math.floor((rawAmount * rate.num) / rate.den) / 10 ** POINTS_DECIMALS
+      : 0;
 
   const doRedeem = async () => {
     setBusy(true);
     try {
       // Atomic approve + redeem in one transaction: on failure the allowance is
-      // never left dangling, on success it is consumed to 0 naturally.
-      const res = await approveAndRedeem(CUSTOMER_ADDRESS, fromM, toM, Number(amount));
+      // never left dangling, on success it is consumed to 0 naturally. The
+      // human "points" input is scaled to raw on-chain units (10^decimals).
+      const res = await approveAndRedeem(CUSTOMER_ADDRESS, fromM, toM, rawAmount);
       setToast({
         kind: 'ok',
         msg: `Redeemed atomically: ${amount} Cafe A → ${estOut} Bookshop B · tx ${res.hash.slice(0, 10)}…`,
@@ -265,7 +277,9 @@ function IssuePanel({ busy, setBusy, setToast }: PanelProps) {
   const doIssue = async () => {
     setBusy(true);
     try {
-      const res = await issuePoints(merchant, customer, Number(amount));
+      // Human "points" -> raw on-chain units (10^decimals).
+      const raw = Math.round(Number(amount) * 10 ** POINTS_DECIMALS);
+      const res = await issuePoints(merchant, customer, raw);
       setToast({
         kind: 'ok',
         msg: `Issued ${amount} to ${customer.slice(0, 6)}… · tx ${res.hash.slice(0, 10)}…`,
@@ -313,7 +327,7 @@ function IssuePanel({ busy, setBusy, setToast }: PanelProps) {
             className="mt-1 w-full rounded border border-slate-700 bg-slate-900 p-2"
           />
         </label>
-        <p className="mt-2 text-sm text-slate-400">Merchant cap: {cap} / 24h</p>
+        <p className="mt-2 text-sm text-slate-400">Merchant cap: {cap === '—' ? cap : points(cap)} / 24h</p>
         <button
           onClick={doIssue}
           disabled={busy}

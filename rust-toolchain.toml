@@ -1,0 +1,9 @@
+# Toolchain pinned to the exact stable release used to produce the committed
+# WASM artifacts (see artifacts/*.wasm). Keeping this in sync with CI makes
+# contract builds byte-reproducible, which the CI gate relies on: a rebuilt
+# WASM whose sha256 differs from the committed artifact fails the build.
+[toolchain]
+channel = "1.96.1"
+targets = ["wasm32v1-none"]
+profile = "minimal"
+components = ["rustfmt", "clippy"]
