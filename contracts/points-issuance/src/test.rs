@@ -267,6 +267,48 @@ fn cap_resets_in_new_window() {
     assert_eq!(LoyaltyTokenClient::new(&env, &token).balance(&customer), 15);
 }
 
+#[test]
+fn expired_window_buckets_stop_counting() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let issuance_id = env.register(PointsIssuance, (&admin,));
+    let client = PointsIssuanceClient::new(&env, &issuance_id);
+    let merchant = generate_addresses(&env, 1)[0].clone();
+    let customer = generate_addresses(&env, 1)[0].clone();
+    let token = env.register(
+        LoyaltyToken,
+        (
+            &issuance_id,
+            String::from_str(&env, "Cafe"),
+            String::from_str(&env, "CAFE"),
+            2u32,
+        ),
+    );
+
+    // A huge window so the bucket never rolls over during the test; we expire
+    // the bucket key via the ledger sequence instead of a timestamp boundary.
+    client.register_merchant(&merchant, &token, &100, &2_000_000u64);
+    client.issue(&merchant, &customer, &60);
+    assert_eq!(client.issued_this_window(&merchant, &customer), 60);
+
+    // TTL for a 2_000_000s window is (2_000_000 / 5) * 3 = 1_200_000 ledgers,
+    // so live_until = 1_200_000. Advancing past that expires the entry.
+    env.ledger().set_sequence_number(1_200_001);
+    assert_eq!(
+        client.issued_this_window(&merchant, &customer),
+        0,
+        "an expired window bucket must stop counting toward the cap"
+    );
+
+    // Cap enforcement resets: a further issuance up to the full cap succeeds.
+    client.issue(&merchant, &customer, &60);
+    assert_eq!(
+        LoyaltyTokenClient::new(&env, &token).balance(&customer),
+        120
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Credit / burn (settlement-facing)
 // ---------------------------------------------------------------------------

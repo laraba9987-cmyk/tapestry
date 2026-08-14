@@ -639,7 +639,7 @@
                   }
                 ]
               },
-              "durability": "persistent",
+              "durability": "temporary",
               "val": {
                 "i128": "200"
               }
@@ -647,7 +647,7 @@
           },
           "ext": "v0"
         },
-        "live_until": 4095
+        "live_until": 51840
       },
       {
         "entry": {

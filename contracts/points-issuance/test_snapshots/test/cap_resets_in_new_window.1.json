@@ -253,7 +253,7 @@
                   }
                 ]
               },
-              "durability": "persistent",
+              "durability": "temporary",
               "val": {
                 "i128": "10"
               }
@@ -261,7 +261,7 @@
           },
           "ext": "v0"
         },
-        "live_until": 4095
+        "live_until": 16
       },
       {
         "entry": {
@@ -286,7 +286,7 @@
                   }
                 ]
               },
-              "durability": "persistent",
+              "durability": "temporary",
               "val": {
                 "i128": "5"
               }
@@ -294,7 +294,7 @@
           },
           "ext": "v0"
         },
-        "live_until": 4095
+        "live_until": 16
       },
       {
         "entry": {

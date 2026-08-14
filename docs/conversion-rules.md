@@ -21,6 +21,32 @@ amount_out = floor(amount_in * num / den)
 - Only the contract admin (governance key, not any merchant) can call
   `set_rate`.
 
+## Dust, rounding, and minimum redemption amounts
+
+`amount_out` is **floor-truncated toward zero**, so every redemption that is
+not an exact multiple of `den` loses the fractional remainder — always in the
+redeeming merchant's favor (the customer receives slightly less than the exact
+fractional value).
+
+Because truncation applies per-redemption, splitting a redemption into smaller
+transactions loses more value than a single large one. Example at rate `4:5`:
+
+```
+redeem(2) + redeem(2) -> 1 + 1 = 2
+redeem(4)             -> 3        (one truncation instead of two)
+```
+
+This is accepted and documented behavior: the contract does **not** batch or
+round up. To bound the relative loss for customers, the protocol recommends a
+**minimum redemption amount of `amount >= den`** so that the truncated fraction
+is at most a small share of the converted value. Implementers may enforce such
+a floor at the dashboard level without changing on-chain semantics.
+
+`converted == 0` redemptions (e.g. `amount < den` at an asymmetric rate) are
+rejected with `ZeroConversion` **before any state change**: the customer's and
+vault's balances, the history ring, and the obligation ledger are all left
+untouched (see `redeem_zero_conversion_reverts_without_state_mutation`).
+
 ## Vault accounting
 
 On `redeem(customer, from, to, amount)` the contract:

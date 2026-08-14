@@ -265,6 +265,94 @@ fn redeem_rejects_zero_conversion() {
 }
 
 #[test]
+fn redeem_zero_conversion_reverts_without_state_mutation() {
+    let ctx = new_ctx();
+    register_cafe(&ctx);
+    register_bookshop(&ctx);
+    set_rate(&ctx, 1, 1000); // amount = 1 < den => converted = 0
+    give_cafe(&ctx, 5);
+
+    let vault = ctx.settlement_id.clone();
+    ctx.token_a_client.approve(&ctx.customer, &vault, &5, &0);
+
+    let customer_before = ctx.token_a_client.balance(&ctx.customer);
+    let vault_before = ctx.token_a_client.balance(&vault);
+
+    let res = ctx.env.try_invoke_contract::<i128, SettlementError>(
+        &ctx.settlement_id,
+        &Symbol::new(&ctx.env, "redeem"),
+        soroban_sdk::vec![
+            &ctx.env,
+            ctx.customer.clone().into_val(&ctx.env),
+            ctx.merchant_a.clone().into_val(&ctx.env),
+            ctx.merchant_b.clone().into_val(&ctx.env),
+            5i128.into_val(&ctx.env)
+        ],
+    );
+    match res {
+        Err(Ok(SettlementError::ZeroConversion)) => {}
+        other => panic!("expected ZeroConversion, got {:?}", other),
+    }
+
+    // No partial effects: balances, history, and obligations are untouched.
+    assert_eq!(
+        ctx.token_a_client.balance(&ctx.customer),
+        customer_before,
+        "customer balance must be unchanged"
+    );
+    assert_eq!(
+        ctx.token_a_client.balance(&vault),
+        vault_before,
+        "vault balance must be unchanged"
+    );
+    assert_eq!(
+        ctx.settlement.history(&ctx.customer).len(),
+        0,
+        "no history entry for a rejected redemption"
+    );
+    assert_eq!(
+        ctx.settlement
+            .net_obligation(&ctx.merchant_a, &ctx.merchant_b),
+        0,
+        "no obligation for a rejected redemption"
+    );
+}
+
+#[test]
+fn dust_rounding_locks_in_floor_behavior() {
+    let ctx = new_ctx();
+    register_cafe(&ctx);
+    register_bookshop(&ctx);
+    set_rate(&ctx, 4, 5); // 4:5
+    give_cafe(&ctx, 100);
+
+    let vault = ctx.settlement_id.clone();
+    ctx.token_a_client.approve(&ctx.customer, &vault, &100, &0);
+
+    // Each 2-point redemption truncates independently: 2 * 4/5 = 1.6 -> 1.
+    let out1 = ctx
+        .settlement
+        .redeem(&ctx.customer, &ctx.merchant_a, &ctx.merchant_b, &2);
+    let out2 = ctx
+        .settlement
+        .redeem(&ctx.customer, &ctx.merchant_a, &ctx.merchant_b, &2);
+    assert_eq!(out1, 1);
+    assert_eq!(out2, 1);
+    assert_eq!(ctx.token_b_client.balance(&ctx.customer), 2);
+
+    // A single 4-point redemption loses nothing to truncation at this rate:
+    // 4 * 4/5 = 3.2 -> 3. The 2+2 path yields 2, the 4 path yields 3, so the
+    // floor truncation gap is documented as accepted behavior (no change).
+    let other = Address::generate(&ctx.env);
+    ctx.issuance.issue(&ctx.merchant_a, &other, &4);
+    ctx.token_a_client.approve(&other, &vault, &4, &0);
+    let out3 = ctx
+        .settlement
+        .redeem(&other, &ctx.merchant_a, &ctx.merchant_b, &4);
+    assert_eq!(out3, 3, "floor(4 * 4/5) = 3");
+}
+
+#[test]
 fn redeem_requires_rate() {
     let ctx = new_ctx();
     register_cafe(&ctx);
@@ -362,6 +450,45 @@ fn redeem_emits_event() {
     let published = events.events();
     // The last invocation (redeem) emits a Redeemed event.
     assert!(!published.is_empty());
+}
+
+#[test]
+fn history_keeps_newest_25_in_order() {
+    let ctx = new_ctx();
+    register_cafe(&ctx);
+    register_bookshop(&ctx);
+    set_rate(&ctx, 1, 1);
+    give_cafe(&ctx, 465); // sum(1..=30)
+
+    let vault = ctx.settlement_id.clone();
+    ctx.token_a_client.approve(&ctx.customer, &vault, &465, &0);
+
+    // 30 sequential redemptions with distinct amounts (1..=30) so ordering is
+    // observable in the retained ring buffer.
+    for i in 1..=30 {
+        let out = ctx
+            .settlement
+            .redeem(&ctx.customer, &ctx.merchant_a, &ctx.merchant_b, &i);
+        assert_eq!(out, i, "rate 1:1 converts one-for-one");
+    }
+
+    let history: soroban_sdk::Vec<SettlementEvent> = ctx.settlement.history(&ctx.customer);
+    assert_eq!(history.len(), 25, "only the newest 25 events are retained");
+
+    // Newest first: amounts 30..=6, seq 29..=5 (the first 5 are dropped).
+    let events: Vec<_> = history.iter().collect();
+    for (idx, e) in events.iter().enumerate() {
+        assert_eq!(e.amount_in, 30 - idx as i128, "event {idx} amount_in");
+        assert_eq!(e.seq, 29 - idx as u64, "event {idx} seq");
+        if idx > 0 {
+            assert!(
+                events[idx - 1].seq > e.seq,
+                "seq must be strictly decreasing (newest first)"
+            );
+        }
+    }
+    assert_eq!(events[0].amount_in, 30, "most recent redemption is first");
+    assert_eq!(events[24].amount_in, 6, "oldest retained redemption is 6");
 }
 
 // ---------------------------------------------------------------------------

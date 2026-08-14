@@ -198,6 +198,7 @@ impl PointsIssuance {
             &customer,
             window,
             issued_in_window + amount,
+            cfg.cap_window_secs,
         );
 
         update_totals(&env, &merchant, |t| {
@@ -340,6 +341,12 @@ fn mint_points(env: &Env, token: &Address, customer: &Address, amount: i128) {
     );
 }
 
+/// Read the points already issued to `customer` by `merchant` in the current
+/// time bucket.
+///
+/// Window keys live in **temporary** storage and carry a TTL (see
+/// `write_window_state`), so a bucket that has expired stops counting toward
+/// the cap — the ledger drops the entry and `get` returns `None` (0).
 fn read_window_state(
     env: &Env,
     merchant: &Address,
@@ -348,7 +355,7 @@ fn read_window_state(
 ) -> (u64, i128) {
     let window = env.ledger().timestamp() / window_secs;
     let key = DataKey::WindowIssued(merchant.clone(), customer.clone(), window);
-    let issued: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+    let issued: i128 = env.storage().temporary().get(&key).unwrap_or(0);
     (window, issued)
 }
 
@@ -358,11 +365,28 @@ fn write_window_state(
     customer: &Address,
     window: u64,
     issued: i128,
+    window_secs: u64,
 ) {
-    env.storage().persistent().set(
-        &DataKey::WindowIssued(merchant.clone(), customer.clone(), window),
-        &issued,
-    );
+    let key = DataKey::WindowIssued(merchant.clone(), customer.clone(), window);
+    env.storage().temporary().set(&key, &issued);
+    // Bound the storage footprint: each (merchant, customer, bucket) key is a
+    // temporary entry that expires a few window periods after its last write.
+    let ttl = window_key_ttl(env, window_secs);
+    env.storage().temporary().extend_ttl(&key, ttl, ttl);
+}
+
+/// Number of ledgers a `WindowIssued` bucket key is kept alive after its last
+/// write.
+///
+/// Approximately three window periods at the ~5s-per-ledger network cadence
+/// (`window_secs / 5 * 3`), floored at the temporary-entry minimum TTL (16) and
+/// capped at the protocol maximum. This guarantees the current bucket survives
+/// its entire window and then expires, so stale buckets stop counting toward
+/// the cap and stop accruing rent.
+fn window_key_ttl(env: &Env, window_secs: u64) -> u32 {
+    let max = env.ledger().max_live_until_ledger();
+    let estimate = ((window_secs / 5) * 3).max(16) as u32;
+    estimate.min(max)
 }
 
 fn update_totals(env: &Env, merchant: &Address, f: impl FnOnce(&mut IssuanceTotals)) {

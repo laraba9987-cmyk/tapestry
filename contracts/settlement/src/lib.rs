@@ -31,7 +31,6 @@ pub enum DataKey {
     EventIndex,
     /// Bounded ring buffer of `SettlementEvent`, newest first.
     History(Address), // keyed by customer for per-customer history
-    HistorySeq(Address), // customer -> highest seq retained
 }
 
 #[contracttype]
@@ -383,6 +382,13 @@ fn next_seq(env: &Env) -> u64 {
     idx
 }
 
+/// Append a redemption event to the customer's bounded ring buffer.
+///
+/// Invariant: index 0 is the newest event; entries are never reordered. When
+/// the buffer is full (`HISTORY_LIMIT = 25`) the oldest entry (the last
+/// position) is dropped, so a customer always sees exactly their most recent
+/// 25 redemptions, newest first. Each event carries a strictly increasing
+/// `seq` from the instance-level `EventIndex` counter.
 fn push_history(env: &Env, customer: &Address, event: &SettlementEvent) {
     let mut history: Vec<SettlementEvent> = env
         .storage()

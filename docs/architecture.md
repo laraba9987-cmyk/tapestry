@@ -37,8 +37,7 @@ anti-abuse issuance caps.
    the merchant's SEP-41 loyalty token address + anti-abuse policy.
 2. `issue(merchant, customer, amount)` — merchant (or protocol admin) mints points to a
    customer; the rolling (bucketed) 24h cap is enforced **on-chain** before the token
-   contract is called.
-3. `redeem(customer, from_merchant, to_merchant, amount)` — settlement contract pulls
+   contract is called.3. `redeem(customer, from_merchant, to_merchant, amount)` — settlement contract pulls
    `amount` of `from` points from the customer (customer-signed), applies the stored
    conversion rate, then asks points-issuance to credit `to` points to the customer.
 4. `settle(from, to, amount)` — a governance/admin call records net settlement of the
@@ -96,7 +95,16 @@ Settlement               -> Address                      // trusted cross-caller
 ```
 
 `window_id = ledger_timestamp_secs / cap_window_secs` — a rolling-but-bucketed window
-(documented in README "Design Decisions").
+(document decisions in README "Design Decisions").
+
+> **Cap semantic (issue #10).** The cap is deliberately **bucketed**, not a true
+> rolling window: bucket boundaries are epoch-aligned, so a customer can collect
+> up to `2×cap` across a boundary. This is a documented approximation. Bucket
+> keys (`WindowIssued`) live in **temporary** storage and are given a TTL of
+> roughly three window periods (~5s/ledger heuristic, floored at the
+> temporary-entry minimum). Expired buckets are dropped by the ledger, so they
+> stop counting toward the cap and stop accruing rent. See
+> `expired_window_buckets_stop_counting`.
 
 ```text
 // settlement
@@ -137,7 +145,11 @@ party can mint or destroy coalition points.
   validates **both** `from_merchant` and `to_merchant` up-front (`UnknownMerchant`).
 - Insufficient balance → underlying SEP-41 `transfer` fails.
 - Rounding: conversion truncates toward zero (`amount * num / den`), always favoring the
-  redeeming merchant; converted = 0 is rejected to avoid no-op redemptions.
+  redeeming merchant; converted = 0 is rejected to avoid no-op redemptions. A rejected
+  `ZeroConversion` redemption performs **no state mutation** — customer/vault balances,
+  history, and obligations are untouched. Because truncation is per-redemption, splitting
+  a redemption loses more value than a single large one (see `conversion-rules.md` for the
+  documented rounding policy and the recommended `amount >= den` minimum).
 - Arithmetic overflow: all amount accumulation uses checked arithmetic and reverts with an
   `Overflow` error rather than silently wrapping — `convert()`'s `amount * num` product, the
   net-obligation ledger, per-merchant issuance totals, and the window cap projection.
