@@ -3,6 +3,7 @@ members = [
     "contracts/token",
     "contracts/points-issuance",
     "contracts/settlement",
+    "contracts/integration-tests",
 ]
 resolver = "2"
 

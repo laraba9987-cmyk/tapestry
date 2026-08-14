@@ -10,7 +10,19 @@ import {
 import { rpc } from '@stellar/stellar-sdk';
 import { RPC_URL } from '../config';
 
-const server = new rpc.Server(RPC_URL);
+// Injectable for tests (see _setServerForTests). Production code never swaps
+// the client, so this stays out of the runtime path.
+let server: rpc.Server = new rpc.Server(RPC_URL);
+
+export function _setServerForTests(s: rpc.Server) {
+  server = s;
+}
+
+// Whether simulated auth entries should be merged into the transaction before
+// signing. 'auto' (default) merges them via rpc.assembleTransaction; 'none'
+// signs the transaction as-is (useful for callers that only need the fee /
+// resource data from simulation, e.g. dry-run estimates).
+export type AuthMode = 'auto' | 'none';
 
 async function getAccount(sourceSecret: string) {
   const kp = Keypair.fromSecret(sourceSecret);
@@ -26,14 +38,41 @@ async function getAccount(sourceSecret: string) {
   );
 }
 
+// Uniform failure handling for the three simulation shapes the RPC can return:
+// an error, a restore preamble, or a usable success. Returns the narrowed
+// success response so callers can safely read `sim.result`.
+function checkedSimulation(
+  sim: rpc.Api.SimulateTransactionResponse
+): rpc.Api.SimulateTransactionSuccessResponse {
+  if (rpc.Api.isSimulationError(sim)) {
+    throw new Error(`Simulation error: ${sim.error}`);
+  }
+  if (rpc.Api.isSimulationRestore(sim)) {
+    throw new Error(
+      'Simulation requires a footprint restore (restorePreamble present). ' +
+        'Restore the account/contract entries on testnet and retry.'
+    );
+  }
+  return sim;
+}
+
 interface InvokeOptions {
   contractId: string;
   method: string;
   args: Array<{ type: string; value: unknown }>;
   signerSecret: string;
+  authMode?: AuthMode;
 }
 
-export async function invokeContract({ contractId, method, args, signerSecret }: InvokeOptions) {
+export type { InvokeOptions };
+
+export async function invokeContract({
+  contractId,
+  method,
+  args,
+  signerSecret,
+  authMode = 'auto',
+}: InvokeOptions) {
   const { kp } = await getAccount(signerSecret);
   const contract = new Contract(contractId);
   const scArgs = args.map((a) =>
@@ -50,14 +89,14 @@ export async function invokeContract({ contractId, method, args, signerSecret }:
     .setTimeout(30)
     .build();
 
-  const sim = await server.simulateTransaction(tx);
-  if (rpc.Api.isSimulationError(sim)) {
-    throw new Error(`Simulation error: ${sim.error}`);
-  }
+  const checked = checkedSimulation(await server.simulateTransaction(tx));
 
+  // Merge the auth entries the simulation produced (signature preimages) into
+  // the transaction itself, so the signature actually authorizes the host
+  // function invocations instead of being silently dropped.
   let prepared = tx;
-  if (sim.result?.auth?.length) {
-    prepared = await server.prepareTransaction(tx);
+  if (authMode === 'auto' && checked.result?.auth?.length) {
+    prepared = rpc.assembleTransaction(tx, checked).build();
   }
   prepared.sign(kp);
 
@@ -85,8 +124,6 @@ interface InvokeOp {
   method: string;
   args: Array<{ type: string; value: unknown }>;
 }
-
-export type { InvokeOptions };
 
 function contractOp(op: InvokeOp) {
   const contract = new Contract(op.contractId);
@@ -166,11 +203,8 @@ export async function readContract<T = unknown>(
     .setTimeout(30)
     .build();
 
-  const sim = await server.simulateTransaction(tx as any);
-  if (rpc.Api.isSimulationError(sim)) {
-    throw new Error(`Simulation error: ${sim.error}`);
-  }
-  return (sim.result?.retval ? scValToNative(sim.result.retval) : null) as T;
+  const checked = checkedSimulation(await server.simulateTransaction(tx as any));
+  return (checked.result?.retval ? scValToNative(checked.result.retval) : null) as T;
 }
 
 export function eventToHuman(ev: any) {

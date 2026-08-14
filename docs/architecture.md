@@ -83,6 +83,12 @@ approve/allowance/mint/burn/set_admin`. `admin` is the points-issuance contract,
 is *always* routed through issuance (where the cap lives) — never callable by merchants
 directly.
 
+**Decimals:** every loyalty token is deployed with `decimals = 2`
+(`POINTS_DECIMALS`, see `scripts/deploy_testnet.sh` and `dashboard/src/config.ts`),
+so "points" are integer units and on-chain balances are raw units × 10². The
+dashboard scales inputs/display around this; the deploy script verifies the
+on-chain `decimals()` after deploying.
+
 ## Data model (storage keys)
 
 ```text

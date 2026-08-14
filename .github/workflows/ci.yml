@@ -14,9 +14,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (pinned in rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
         with:
+          # Keep in sync with the `channel` in rust-toolchain.toml so CI wasm
+          # is byte-identical to scripts/build.sh (the sha256 gate below
+          # enforces this).
+          toolchain: '1.96.1'
+          components: rustfmt, clippy
           targets: wasm32v1-none
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -24,17 +29,47 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run tests
-        run: cargo test --workspace
+      # WASM must exist before `cargo test`: the integration-test harness
+      # deploys the real artifacts (contracts/integration-tests).
       - name: Build wasm (SDK 27 needs wasm32v1-none)
         run: |
+          REGISTRY_SRC="${CARGO_HOME:-$HOME/.cargo}/registry"
+          export RUSTFLAGS="--remap-path-prefix=$REGISTRY_SRC=/__cargo_registry ${RUSTFLAGS:-}"
           for crate in token points-issuance settlement; do
             cargo build --release --target wasm32v1-none -p tapestry-$crate
           done
           ls -lh target/wasm32v1-none/release/*.wasm
+      - name: Verify committed wasm artifacts match the build
+        run: |
+          set -euo pipefail
+          for pair in "tapestry_token.wasm:token.wasm" \
+                      "tapestry_points_issuance.wasm:points_issuance.wasm" \
+                      "tapestry_settlement.wasm:settlement.wasm"; do
+            built="${pair%%:*}"; committed="${pair#*:}"
+            echo "==> comparing artifacts/$committed"
+            sha256sum "target/wasm32v1-none/release/$built" "artifacts/$committed"
+            test "$(sha256sum "target/wasm32v1-none/release/$built" | awk '{print $1}')" = \
+                 "$(sha256sum "artifacts/$committed" | awk '{print $1}')" || {
+              echo "error: artifacts/$committed is stale — rebuild with scripts/build.sh and commit the result" >&2
+              exit 1
+            }
+          done
+      - name: Enforce wasm size budget (64 KiB)
+        run: |
+          set -euo pipefail
+          for w in target/wasm32v1-none/release/*.wasm; do
+            size=$(stat -c%s "$w")
+            echo "$w: $size bytes"
+            if [ "$size" -gt 65536 ]; then
+              echo "error: $w ($size bytes) exceeds the 64 KiB budget" >&2
+              exit 1
+            fi
+          done
+      - name: Run tests
+        run: cargo test --workspace
 
   dashboard:
-    name: Dashboard (typecheck + build)
+    name: Dashboard (typecheck + test + build)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -47,4 +82,5 @@ jobs:
           cache: npm
           cache-dependency-path: dashboard/package-lock.json
       - run: npm ci
+      - run: npm test
       - run: npm run build

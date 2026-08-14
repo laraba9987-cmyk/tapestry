@@ -1807,6 +1807,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tapestry-integration-tests"
+version = "0.1.0"
+dependencies = [
+ "soroban-sdk",
+ "tapestry-points-issuance",
+ "tapestry-settlement",
+ "tapestry-token",
+]
+
+[[package]]
 name = "tapestry-points-issuance"
 version = "0.1.0"
 dependencies = [

@@ -81,6 +81,7 @@ lock-in, net obligation, reconciliation, capping, and history queries.
 cargo build --release --target wasm32v1-none   # needs Rust with wasm32v1-none
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
 
 # deploy (testnet) — see scripts/deploy_testnet.sh
 ./scripts/deploy_testnet.sh
@@ -92,15 +93,34 @@ cd dashboard && npm install && npm run dev
 The dashboard needs the testnet signing keys in `dashboard/.env.local`
 (copy `dashboard/.env.local.example`, gitignored).
 
+## WASM artifacts and reproducibility
+
+`artifacts/*.wasm` are the canonical release binaries used by the deploy
+scripts and by `contracts/integration-tests`. **They must always be kept in
+sync with the contract source**:
+
+- Rebuild with `scripts/build.sh` (uses the toolchain pinned in
+  `rust-toolchain.toml`) and commit the refreshed artifacts whenever contract
+  code changes.
+- CI enforces this: it rebuilds the WASM, compares the `sha256` of each rebuilt
+  binary against the committed artifact, and fails the build on mismatch. A
+  rebuilt binary over 64 KiB also fails the build.
+- `rust-toolchain.toml` pins the exact stable release the committed artifacts
+  were built with, so CI output is byte-identical to `scripts/build.sh`.
+
 ## Status / Roadmap
 
-- [x] Contracts + 49 unit tests (caps, rounding, over-cap, allowance &
+- [x] Contracts + 62 unit tests (caps, rounding, over-cap, allowance &
       allowance-expiry, multi-merchant isolation, rate directionality,
-      oversettlement, rate bound, TTL/storage budgeting)
+      oversettlement, rate bound, TTL/storage budgeting, error codes)
+- [x] Integration harness (`contracts/integration-tests`) deploying the real
+      WASM with explicit auth entries (issue → approve → redeem → obligation)
 - [x] Deployed + seeded on testnet, verified live redemption flow
 - [x] Dashboard (Redeem / Issue / Admin tabs) wired to testnet; approve + redeem
-      submitted atomically in a single transaction
-- [x] CI (fmt, clippy, tests, wasm build, dashboard build)
+      submitted atomically in a single transaction; RPC auth/restore handled
+      with unit tests
+- [x] CI (fmt, clippy, tests, wasm build + reproducibility/size gate, dashboard
+      build + tests)
 - [ ] gas-gated revocation of stale allowances
 - [ ] batch reconciliation triggers, cross-platform settlement (USDC)
 - [ ] permissionless merchant onboarding via governance vote

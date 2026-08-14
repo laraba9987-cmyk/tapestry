@@ -16,6 +16,12 @@ fi
 
 TARGET=wasm32v1-none
 
+# Strip host-specific source paths (CARGO_HOME, build dir) from the artifacts so
+# that every machine produces byte-identical WASM. rustc embeds registry crate
+# source paths in panic/track_caller locations.
+REGISTRY_SRC="${CARGO_HOME:-$HOME/.cargo}/registry"
+export RUSTFLAGS="--remap-path-prefix=$REGISTRY_SRC=/__cargo_registry ${RUSTFLAGS:-}"
+
 for pkg in tapestry-token tapestry-points-issuance tapestry-settlement; do
   echo "==> Building $pkg (wasm)"
   cargo build --release --target "$TARGET" -p "$pkg"

@@ -1,0 +1,19 @@
+[package]
+name = "tapestry-integration-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Integration harness: exercises the real WASM artifacts (built by
+# scripts/build.sh / CI) against the host, using explicit auth entries rather
+# than blanket mock_all_auths. Kept out of production build output.
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+soroban-sdk = { version = "27.0.6", features = ["testutils", "alloc"] }
+tapestry-token = { path = "../token", features = ["testutils"] }
+tapestry-points-issuance = { path = "../points-issuance", features = ["testutils"] }
+tapestry-settlement = { path = "../settlement", features = ["testutils"] }

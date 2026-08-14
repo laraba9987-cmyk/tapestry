@@ -1,6 +1,13 @@
 export const RPC_URL = 'https://soroban-testnet.stellar.org';
 export const NETWORK_PASSPHRASE = 'Test SDF Network ; September 2015';
 
+// Canonical number of decimal places for loyalty-point tokens. Must match the
+// `--decimals` value used by scripts/deploy_testnet.sh (verified on-chain by
+// that script). The dashboard treats all point amounts as integer "points":
+// raw on-chain units are scaled by 10^POINTS_DECIMALS on display and when
+// invoking contracts.
+export const POINTS_DECIMALS = 2;
+
 export interface Merchant {
   name: string;
   address: string;

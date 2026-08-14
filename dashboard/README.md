@@ -27,7 +27,16 @@ These are the testnet signing keys used to invoke contracts from the browser.
 ```sh
 npm run dev      # dev server on http://localhost:5173
 npm run build    # type-check + production build → dist/
+npm test         # unit tests (vitest) for the RPC/auth layer
 ```
+
+## Decimals
+
+Loyalty-point tokens are deployed with 2 decimal places (`POINTS_DECIMALS` in
+`src/config.ts`, matched by `scripts/deploy_testnet.sh`). All dashboard inputs
+are integer "points" (1 point = 100 raw units); raw on-chain balances are
+scaled down by `10^POINTS_DECIMALS` for display and amounts are scaled up
+before invoking a contract.
 
 ## What it does
 
@@ -47,6 +56,9 @@ Contract addresses, merchant addresses, and the customer address are in
 
 ## Testing
 
-The SDK integration (simulate → prepareTransaction → sign → send → poll) was
-validated end-to-end against testnet: issue 100 → approve → redeem 100
-produces exactly the expected balances, net obligation, and history.
+The SDK integration (simulate → assemble/prepareTransaction → sign → send →
+poll) is covered by `src/lib/contract.test.ts`, which fakes the RPC server and
+asserts that simulated auth entries are merged into the transaction before
+signing, restore preambles are surfaced, and `authMode` is honored. The flow
+was additionally validated end-to-end against testnet: issue 100 → approve →
+redeem 100 produces exactly the expected balances, net obligation, and history.
